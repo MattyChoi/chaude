@@ -1,0 +1,47 @@
+name: chaude
+
+x-gpu: &gpu
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu, utility, compute]
+
+services:
+  llama-server:
+    image: ${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda}
+    <<: *gpu
+    restart: unless-stopped
+    environment:
+      LLAMA_CACHE: /models
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - ./models:/models
+    # no ports: -> only accessible by other containers
+    command: >
+      --host 0.0.0.0 --port 8080
+      -m /models/unsloth/Qwen3.6-27B-Q4_K_M.gguf
+      --alias ${MODEL_ALIAS}
+      --no-mmproj
+      -ngl 999
+      -fa on
+      -c ${CTX_SIZE:-32678}
+      --parallel ${PARALLEL:-1}
+      -b ${BATCH_SIZE:-4096} -ub ${UBATCH_SIZE:-1024}
+      --cache-type-k ${KV_CACHE_TYPE:-q8_0} --cache-type-v ${KV_CACHE_TYPE:-q8_0}
+      --spec-type ${SPEC_TYPE:-draft-mtp}
+      --spec-draft-n-max ${SPEC_DRAFT_N_MAX:-3}
+      --jinja
+      --metrics
+      --temp 0.6 --top-k 20 --top-p 0.95 --min-p 0.0
+      ${SPEC_EXTRA_ARGS:-}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 80   # first start downloads ~16 GB
+      start_period: 60s
+
+  

@@ -1,7 +1,8 @@
-logs.txt
+logs.md
+models/
+workspace/
+.venv/
+**/.venv/
+**/__pycache__/
+.git/
 .env
-models/*
-!models/.gitkeep
-workspace/*
-!workspace/.gitkeep
-__pycache__/*

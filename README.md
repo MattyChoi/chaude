@@ -54,6 +54,13 @@ The RAG pipeline: To ground AI responses in your data, you need:
 
 ## Resources
 
+- hf models: https://huggingface.co/models
+- ollama docs: https://github.com/ollama/ollama/blob/main/docs/api.md
+- openai docs: https://developers.openai.com/api/reference/resources/chat
+- ollama api: https://medium.com/@billvunguyen/run-your-own-llm-locally-a-guide-to-self-hosting-1f3fb8f984bb
+- MTP: https://www.pedroalonso.net/blog/qwen-mtp-speculative-decoding-4090/
 - https://onyx.app/insights/self-hosted-llm-teams
-- https://huggingface.co/models
-- 
+- https://www.datacamp.com/tutorial/run-llms-locally-tutorial
+- https://alain-airom.medium.com/run-big-llms-on-small-gpus-a-hands-on-guide-to-4-bit-quantization-and-qlora-40e9e2c95054
+- https://towardsdatascience.com/self-hosting-your-first-llm/
+- https://www.premai.io/blog/self-hosted-llm-guide-setup-tools-cost-comparison-2026/
