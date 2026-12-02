@@ -1,4 +1,4 @@
-.PHONY: lint fmt types test up down serve
+.PHONY: lint fmt types test up down server-image serve
 
 
 ### Python lints, fmts, types, tests
@@ -21,6 +21,9 @@ up:  ## Start the local stack
 
 down:  ## Stop and remove containers, keeping data
 	docker compose down
+
+server-image:
+	docker build -f docker/server.Dockerfile -t ollama-shim .
 
 serve:  ## uvicorn server
 	cd serve && UPSTREAM_URL=http://localhost:8080 uv run uvicorn app:app --port 11434

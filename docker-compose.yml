@@ -44,4 +44,19 @@ services:
       retries: 80   # first start downloads ~16 GB
       start_period: 60s
 
+  ollama-shim:
+    build:
+      context: .
+      dockerfile: docker/server.Dockerfile
+    restart: unless-stopped
+    environment:
+      UPSTREAM_URL: http://llama-server:8080     # Compose DNS: service name = hostname
+      MODEL_ALIAS: ${MODEL_ALIAS}
+      HF_MODEL: ${HF_MODEL}
+      OLLAMA_COMPAT_VERSION: ${OLLAMA_COMPAT_VERSION:-0.40.0}
+    ports:
+      - "${OLLAMA_PORT:-11434}:11434"
+    depends_on:
+      llama-server:
+        condition: service_healthy
   
