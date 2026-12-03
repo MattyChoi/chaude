@@ -59,4 +59,43 @@ services:
     depends_on:
       llama-server:
         condition: service_healthy
-  
+
+  # The real Ollama daemon
+  #
+  # Real Ollama has its own engine and model store. It CANNOT share the 4090
+  # with a loaded 27B in llama-server (VRAM). Stop llama-server first:
+  #   docker compose stop llama-server ollama-shim agents
+  #   docker compose --profile native-ollama up -d ollama
+  # ollama:
+  #   image: ollama/ollama:latest
+  #   <<: *gpu
+  #   profiles: ["native-ollama"]
+  #   restart: unless-stopped
+  #   environment:
+  #     OLLAMA_FLASH_ATTENTION: "1"
+  #     OLLAMA_KV_CACHE_TYPE: q8_0
+  #     OLLAMA_CONTEXT_LENGTH: "32768"
+  #   volumes:
+  #     - ollama-data:/root/.ollama
+  #   ports:
+  #     - "11435:11434"
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main     # pin a release tag once it works
+    restart: unless-stopped
+    environment:
+      # Talk to the shim's OpenAI-compatible API, inside the compose network
+      OPENAI_API_BASE_URL: http://ollama-shim:11434/v1
+      OPENAI_API_KEY: sk-local                    # any value; nothing checks it
+      ENABLE_OLLAMA_API: "false"                  # otherwise the model can show up twice
+      WEBUI_SECRET_KEY: ${WEBUI_SECRET_KEY}
+    volumes:
+      - open-webui-data:/app/backend/data         # users, chats, settings
+    ports:
+      - "${WEBUI_PORT:-3001}:8080"                # 3000 is already Grafana
+    depends_on:
+      - ollama-shim
+
+volumes:
+  ollama-data:
+  open-webui-data:

@@ -1,5 +1,18 @@
-.PHONY: lint fmt types test up down server-image serve
+.PHONY: setup lock up down lint fmt types test server-image serve
 
+setup:         ## one-time: create .venv with every service's deps + dev tools (from uv.lock)
+	uv sync --all-packages
+
+lock:          ## refresh pinned versions after editing any pyproject.toml (or to upgrade)
+	uv lock --upgrade
+
+up:            ## start the stack
+	@test -f .env || cp .env.example .env
+	docker compose up -d --build
+	@echo "Waiting for llama-server (watch: make logs)…"
+
+down:
+	docker compose down
 
 ### Python lints, fmts, types, tests
 lint:  ## ruff check + format check
@@ -16,13 +29,7 @@ types:  ## mypy
 test:  ## pytest
 	uv run pytest
 
-up:  ## Start the local stack
-	docker compose up -d --wait
-
-down:  ## Stop and remove containers, keeping data
-	docker compose down
-
-server-image:
+image:
 	docker build -f docker/server.Dockerfile -t ollama-shim .
 
 serve:  ## uvicorn server
