@@ -1,4 +1,4 @@
-.PHONY: setup lock up down logs lint fmt types test image serve swarm clean-wsp
+.PHONY: setup lock up down logs models use-model lint fmt types test image serve swarm clean-wsp
 
 setup:         ## one-time: create .venv with every service's deps + dev tools (from uv.lock)
 	uv sync --all-packages
@@ -16,6 +16,13 @@ down:
 
 logs:
 	docker compose logs -f llama-server
+
+models:        ## list model presets (presets/*.env); * marks the active one
+	uv run scripts/use_model.py
+
+use-model:     ## switch model:  make use-model MODEL=qwen3.6-27b   (then restart llama-server)
+	@test -n "$(MODEL)" || (echo "usage: make use-model MODEL=<preset>"; uv run scripts/use_model.py; exit 1)
+	uv run scripts/use_model.py $(MODEL)
 
 ### Python lints, fmts, types, tests
 lint:  ## ruff check + format check

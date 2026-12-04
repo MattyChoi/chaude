@@ -22,7 +22,7 @@ services:
     # no ports: -> only accessible by other containers
     command: >
       --host 0.0.0.0 --port 8080
-      -m /models/unsloth/Qwen3.6-27B-Q4_K_M.gguf
+      -hf ${HF_MODEL}
       --alias ${MODEL_ALIAS}
       --no-mmproj
       -ngl 999
@@ -35,13 +35,15 @@ services:
       --spec-draft-n-max ${SPEC_DRAFT_N_MAX:-3}
       --jinja
       --metrics
-      --temp 0.6 --top-k 20 --top-p 0.95 --min-p 0.0
+      --temp ${TEMP:-0.6} --top-k ${TOP_K:-20} --top-p ${TOP_P:-0.95} --min-p ${MIN_P:-0.0}
+      --presence-penalty ${PRESENCE_PENALTY:-0.0}
+      ${MODEL_EXTRA_ARGS:-}
       ${SPEC_EXTRA_ARGS:-}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
       interval: 15s
       timeout: 5s
-      retries: 80   # first start downloads ~16 GB
+      retries: 120         # first start downloads 17-32 GB
       start_period: 60s
 
   ollama-shim:
