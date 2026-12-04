@@ -34,7 +34,7 @@ def options_to_openai(options: Options | None) -> dict[str, Any]:
     return out
 
 
-def format_to_openai(fmt: str | dict | None) -> dict[str, Any]:
+def format_to_openai(fmt: str | dict[str, Any] | None) -> dict[str, Any]:
     if fmt == "json":
         return {"type": "json_object"}
     if isinstance(fmt, dict):
@@ -43,8 +43,8 @@ def format_to_openai(fmt: str | dict | None) -> dict[str, Any]:
 
 
 def build_openai_body(
-    body: ChatRequest | GenerateRequest, messages: list[dict], stream: bool
-) -> dict:
+    body: ChatRequest | GenerateRequest, messages: list[dict[str, Any]], stream: bool
+) -> dict[str, Any]:
     req: dict[str, Any] = {"model": MODEL_ALIAS, "messages": messages, "stream": stream}
     req.update(options_to_openai(body.options))
     if rf := format_to_openai(body.format):
@@ -58,7 +58,7 @@ def build_openai_body(
     return req
 
 
-def build_completion_body(body: GenerateRequest, stream: bool) -> dict:
+def build_completion_body(body: GenerateRequest, stream: bool) -> dict[str, Any]:
     """Raw mode: /v1/completions with the prompt verbatim (no chat template)."""
     req: dict[str, Any] = {"model": MODEL_ALIAS, "prompt": body.prompt, "stream": stream}
     req.update(options_to_openai(body.options))
@@ -75,7 +75,7 @@ def messages_to_openai(msgs: list[Message]) -> list[dict[str, Any]]:
     ids, pending, out = itertools.count(), [], []
     for m in msgs:
         role = m.get("role", "user")
-        content: str | list[dict] = m.get("content", "") or ""
+        content: str | list[dict[str, Any]] = m.get("content", "") or ""
         if images := m.get("images"):
             content = [{"type": "text", "text": content}] + [
                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img}"}}

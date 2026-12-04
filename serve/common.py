@@ -1,5 +1,6 @@
 import os
 from datetime import UTC, datetime
+from typing import Any
 
 import httpx
 
@@ -23,7 +24,7 @@ def now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
-def model_entry() -> dict:
+def model_entry() -> dict[str, Any]:
     quant = HF_MODEL.split(":")[-1] if ":" in HF_MODEL else "unknown"
     return {
         "name": f"{MODEL_ALIAS}:latest",

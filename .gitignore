@@ -1,6 +1,7 @@
 logs.md
 models/
 workspace/
+playground/
 .venv/
 **/.venv/
 **/__pycache__/

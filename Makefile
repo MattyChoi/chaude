@@ -1,4 +1,4 @@
-.PHONY: setup lock up down lint fmt types test server-image serve
+.PHONY: setup lock up down logs lint fmt types test image serve swarm clean-wsp
 
 setup:         ## one-time: create .venv with every service's deps + dev tools (from uv.lock)
 	uv sync --all-packages
@@ -13,6 +13,9 @@ up:            ## start the stack
 
 down:
 	docker compose down
+
+logs:
+	docker compose logs -f llama-server
 
 ### Python lints, fmts, types, tests
 lint:  ## ruff check + format check
@@ -31,6 +34,14 @@ test:  ## pytest
 
 image:
 	docker build -f docker/server.Dockerfile -t ollama-shim .
+	docker build -f docker/agents.Dockerfile -t agents .
 
 serve:  ## uvicorn server
 	cd serve && UPSTREAM_URL=http://localhost:8080 uv run uvicorn app:app --port 11434
+
+PROMPT := "Explain how MTP speculative decoding works, estimate the expected tokens per verify step at 75% acceptance with 3 drafts, and write a Python function that computes it."
+swarm:         ## run a demo task through the agent swarm
+	uv run agents/run_task.py $(PROMPT)
+
+clean-wsp:  ## delete everything in workspace/ except .gitkeep
+	find workspace -mindepth 1 ! -path workspace/.gitkeep -delete

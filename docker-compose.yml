@@ -80,6 +80,26 @@ services:
   #   ports:
   #     - "11435:11434"
 
+  agents:
+    build:
+      context: .
+      dockerfile: docker/agents.Dockerfile
+    restart: unless-stopped
+    environment:
+      LLM_BACKEND: ${AGENT_LLM_BACKEND:-openai}
+      LLM_BASE_URL: http://ollama-shim:11434
+      MODEL_ALIAS: ${MODEL_ALIAS}
+      MAX_WORKERS: ${AGENT_MAX_WORKERS:-4}
+      MAX_REVISIONS: ${AGENT_MAX_REVISIONS:-2}
+      ENABLE_THINKING: ${AGENT_ENABLE_THINKING:-false}
+      WORKSPACE_DIR: /workspace
+    volumes:
+      - ./workspace:/workspace
+    ports:
+      - "8200:8200"
+    depends_on:
+      - ollama-shim
+
   open-webui:
     image: ghcr.io/open-webui/open-webui:main     # pin a release tag once it works
     restart: unless-stopped
@@ -99,3 +119,4 @@ services:
 volumes:
   ollama-data:
   open-webui-data:
+  workspace:

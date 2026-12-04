@@ -56,7 +56,9 @@ DRAFT = Counter(
 INFLIGHT = Gauge("shim_inflight_requests", "In-flight requests")
 
 
-def record_timings(timings: dict | None, usage: dict | None = None) -> dict:
+def record_timings(
+    timings: dict[str, Any] | None, usage: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Pull llama-server `timings` (and/or OpenAI `usage`) into metrics.
 
     Returns normalized stats.
@@ -80,7 +82,7 @@ def record_timings(timings: dict | None, usage: dict | None = None) -> dict:
     }
 
 
-def tool_calls_to_ollama(tcs: list[dict]) -> list[dict]:
+def tool_calls_to_ollama(tcs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out = []
     for tc in tcs:
         fn = tc.get("function", {})
@@ -93,7 +95,7 @@ def tool_calls_to_ollama(tcs: list[dict]) -> list[dict]:
     return out
 
 
-def final_stats(stats: dict, t0: float, done_reason: str) -> dict:
+def final_stats(stats: dict[str, Any], t0: float, done_reason: str) -> dict[str, Any]:
     return {
         "done": True,
         "done_reason": done_reason,
@@ -111,7 +113,9 @@ CHAT_PATH = "/v1/chat/completions"
 COMPLETION_PATH = "/v1/completions"
 
 
-async def stream_upstream(req: dict, path: str = CHAT_PATH) -> AsyncIterator[dict]:
+async def stream_upstream(
+    req: dict[str, Any], path: str = CHAT_PATH
+) -> AsyncIterator[dict[str, Any]]:
     """Yield parsed SSE chunks from a llama-server OpenAI-compatible endpoint."""
     async with client.stream("POST", f"{UPSTREAM}{path}", json=req) as r:
         if r.status_code != 200:
@@ -134,8 +138,8 @@ def chunk(
     shape: str = "chat",
     content: str = "",
     thinking: str = "",
-    tool_calls: list | None = None,
-) -> dict:
+    tool_calls: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     base = {"model": model_name, "created_at": now_iso(), "done": False}
     if shape == "chat":
         msg: dict[str, Any] = {"role": "assistant", "content": content}
@@ -152,17 +156,17 @@ def chunk(
 
 
 async def events(
-    req: dict,
+    req: dict[str, Any],
     endpoint: str,
     t0: float,
     model_name: str = MODEL_ALIAS,
     shape: str = "chat",
     path: str = CHAT_PATH,
-) -> AsyncIterator[dict]:
+) -> AsyncIterator[dict[str, Any]]:
     INFLIGHT.inc()
     first = True
     timings, usage, reason = None, None, "stop"
-    tc_acc: dict[int, dict] = {}
+    tc_acc: dict[int, dict[str, Any]] = {}
     status = "ok"
     try:
         async for ev in stream_upstream(req, path):
@@ -209,7 +213,7 @@ async def events(
 
 
 async def run_generation(
-    endpoint: str, body: ChatRequest | GenerateRequest, messages: list[dict], shape: str
+    endpoint: str, body: ChatRequest | GenerateRequest, messages: list[dict[str, Any]], shape: str
 ) -> Response:
     """shape = 'chat' (message objects) or 'generate' (response strings)."""
     stream = body.stream
@@ -258,7 +262,7 @@ async def passthrough(
     url: str,
     endpoint: str,
     raw: bytes,
-    headers: dict,
+    headers: dict[str, str],
     t0: float,
 ) -> Response:
     INFLIGHT.inc()
