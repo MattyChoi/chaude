@@ -1,4 +1,4 @@
-.PHONY: setup lock up down logs models use-model lint fmt types test image serve swarm clean-wsp dashboard
+.PHONY: setup lock up down logs models use-model lint fmt types test image serve swarm clean-wsp dashboard smoke bench nospec spec
 
 setup:         ## one-time: create .venv with every service's deps + dev tools (from uv.lock)
 	uv sync --all-packages
@@ -55,3 +55,15 @@ clean-wsp:  ## delete everything in workspace/ except .gitkeep
 
 dashboard:     ## regenerate Grafana dashboard JSON
 	uv run monitoring/grafana/build_dashboard.py
+
+smoke:         ## check every component
+	bash scripts/smoke-test.sh
+
+bench:         ## decode tok/s + draft acceptance
+	uv run scripts/bench.py --runs 2
+
+nospec:        ## restart llama-server with speculative decoding off (baseline)
+	SPEC_TYPE=none docker compose up -d llama-server
+
+spec:          ## restart llama-server with MTP speculative decoding
+	SPEC_TYPE=draft-mtp docker compose up -d llama-server
