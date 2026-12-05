@@ -27,7 +27,7 @@ services:
       --no-mmproj
       -ngl 999
       -fa on
-      -c ${CTX_SIZE:-32678}
+      -c ${CTX_SIZE:-32768}
       --parallel ${PARALLEL:-1}
       -b ${BATCH_SIZE:-4096} -ub ${UBATCH_SIZE:-1024}
       --cache-type-k ${KV_CACHE_TYPE:-q8_0} --cache-type-v ${KV_CACHE_TYPE:-q8_0}
@@ -116,9 +116,45 @@ services:
     ports:
       - "${WEBUI_PORT:-3001}:8080"                # 3000 is already Grafana
     depends_on:
-      - ollama-shim
+      - ollama-shim  
+      
+  gpu-exporter:
+    image: utkuozdemir/nvidia_gpu_exporter:1.2.1
+    <<: *gpu                                     # needs the GPU to run nvidia-smi
+    restart: unless-stopped
+    command:
+      # explicit list: auto-detect crashes on newer drivers' power_smoothing fields
+      - --query-field-names=utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,clocks.current.sm
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: utility
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d        # keep two weeks of history
+      - --web.enable-lifecycle                   # allows POST /-/reload after config edits
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus              # named volume: survives rebuilds
+    ports: ["${PROMETHEUS_PORT:-9090}:9090"]
+
+  grafana:
+    image: grafana/grafana:12.0.0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me}
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/qwen.json
+      GF_DASHBOARDS_MIN_REFRESH_INTERVAL: 1s
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports: ["${GRAFANA_PORT:-3000}:3000"]
+    depends_on: [prometheus]
 
 volumes:
   ollama-data:
   open-webui-data:
+  prometheus-data:
+  grafana-data:
   workspace:

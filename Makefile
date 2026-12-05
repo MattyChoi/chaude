@@ -1,4 +1,4 @@
-.PHONY: setup lock up down logs models use-model lint fmt types test image serve swarm clean-wsp
+.PHONY: setup lock up down logs models use-model lint fmt types test image serve swarm clean-wsp dashboard
 
 setup:         ## one-time: create .venv with every service's deps + dev tools (from uv.lock)
 	uv sync --all-packages
@@ -52,3 +52,6 @@ swarm:         ## run a demo task through the agent swarm
 
 clean-wsp:  ## delete everything in workspace/ except .gitkeep
 	find workspace -mindepth 1 ! -path workspace/.gitkeep -delete
+
+dashboard:     ## regenerate Grafana dashboard JSON
+	uv run monitoring/grafana/build_dashboard.py

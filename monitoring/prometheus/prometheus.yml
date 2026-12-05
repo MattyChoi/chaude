@@ -1,0 +1,25 @@
+global:
+  scrape_interval: 5s        # "real-time" — pairs with Grafana's 5s refresh
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: llama-server
+    metrics_path: /metrics  # default is /metrics, but we can be explicit
+    static_configs:
+      - targets: ["llama-server:8080"]
+
+  - job_name: ollama-shim
+    static_configs:
+      - targets: ["ollama-shim:11434"]
+
+  - job_name: agents
+    static_configs:
+      - targets: ["agents:8200"]
+
+  - job_name: gpu
+    static_configs:
+      - targets: ["gpu-exporter:9835"]
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
