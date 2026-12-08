@@ -1,0 +1,9 @@
+# Images now build from the project root (so they can see uv.lock).
+# Never send the 16 GB model cache or local venvs to the Docker daemon.
+models/
+workspace/
+.venv/
+**/.venv/
+**/__pycache__/
+.git/
+.env

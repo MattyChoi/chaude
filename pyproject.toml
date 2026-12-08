@@ -47,3 +47,8 @@ members = [
     "agents",
     "rag",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# in-memory Qdrant (used by the tests) ignores payload indexes and warns about it
+filterwarnings = ["ignore:Payload indexes have no effect:UserWarning"]

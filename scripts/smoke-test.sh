@@ -22,6 +22,10 @@ echo "     targets: $UP"
 echo "$UP" | grep -q "=0" && fail "a scrape target is down" || pass "all scrape targets up"
 curl -fsS localhost:3000/api/health >/dev/null && pass "grafana → http://localhost:3000" || fail "grafana"
 
+echo "Knowledge (RAG)"
+curl -fsS localhost:6333/readyz >/dev/null && pass "qdrant → http://localhost:6333/dashboard" || fail "qdrant"
+curl -fsS localhost:8300/health >/dev/null && pass "rag-api → POST http://localhost:8300/ask" || fail "rag-api (first start downloads embedding models)"
+
 echo "Chat UI"
 curl -fsS "localhost:${WEBUI_PORT:-3001}/health" >/dev/null && pass "open-webui → http://localhost:${WEBUI_PORT:-3001}" || fail "open-webui (first start can take ~1 min)"
 

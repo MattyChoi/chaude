@@ -365,6 +365,88 @@ ts(
 )
 y += 8
 
+
+# --- Row 4: knowledge retrieval (RAG)
+row("Knowledge retrieval (RAG)", y)
+y += 1
+stat("Chunks indexed", "max(rag_index_points)", 0, y, decimals=0)
+stat(
+    "Docs indexed (24h)",
+    'sum(increase(rag_ingest_documents_total{result="indexed"}[24h]))',
+    4,
+    y,
+    decimals=0,
+)
+stat(
+    "Ingest errors (24h)",
+    'sum(increase(rag_ingest_documents_total{result="error"}[24h]))',
+    8,
+    y,
+    decimals=0,
+    thresholds=[{"color": "green", "value": None}, {"color": "red", "value": 1}],
+)
+stat(
+    "Oldest source sync",
+    "time() - min(rag_last_sync_timestamp_seconds)",
+    12,
+    y,
+    unit="s",
+    decimals=0,
+    thresholds=[
+        {"color": "green", "value": None},
+        {"color": "orange", "value": 3600},
+        {"color": "red", "value": 21600},
+    ],
+)
+stat(
+    "Retrieval p95",
+    'histogram_quantile(0.95, sum by (le) (rate(rag_retrieve_seconds_bucket{stage="hybrid"}[15m])))',
+    16,
+    y,
+    unit="s",
+    decimals=3,
+)
+stat(
+    "Grounded answers",
+    'sum(rate(rag_queries_total{grounded="true"}[1h])) / clamp_min(sum(rate(rag_queries_total[1h])), 1e-9)',
+    20,
+    y,
+    unit="percentunit",
+    thresholds=[
+        {"color": "red", "value": None},
+        {"color": "orange", "value": 0.6},
+        {"color": "green", "value": 0.85},
+    ],
+)
+y += 4
+ts(
+    "Ingestion by source",
+    [
+        (
+            "sum by (source, result) (rate(rag_ingest_documents_total[15m]))",
+            "{{source}} {{result}}",
+        ),
+    ],
+    0,
+    y,
+    w=12,
+    unit="ops",
+)
+ts(
+    "Retrieval latency p95 by stage",
+    [
+        (
+            "histogram_quantile(0.95, sum by (le, stage) (rate(rag_retrieve_seconds_bucket[5m])))",
+            "{{stage}}",
+        ),
+    ],
+    12,
+    y,
+    w=12,
+    unit="s",
+)
+y += 8
+
 dashboard = {
     "uid": "qwen",
     "title": "Qwen · RTX 4090 · llama.cpp + Agents",
