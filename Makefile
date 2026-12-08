@@ -1,4 +1,4 @@
-.PHONY: setup lock up down logs models use-model lint fmt types test image serve swarm clean-wsp dashboard smoke bench nospec spec
+.PHONY: setup lock up down logs models use-model lint fmt types test image serve swarm clean-wsp rag rag-sync rag-full-sync rag-eval rag-inspect ask dashboard smoke bench nospec spec
 
 setup:         ## one-time: create .venv with every service's deps + dev tools (from uv.lock)
 	uv sync --all-packages
@@ -52,6 +52,25 @@ swarm:         ## run a demo task through the agent swarm
 
 clean-wsp:  ## delete everything in workspace/ except .gitkeep
 	find workspace -mindepth 1 ! -path workspace/.gitkeep -delete
+
+rag:           ## start the knowledge layer (qdrant, rag-api, rag-ingest)
+	docker compose up -d --build qdrant rag-api rag-ingest
+
+rag-sync:      ## sync all enabled connectors now (incremental)
+	docker compose exec rag-ingest python -m rag.knowledge.ingest --once
+
+rag-full-sync: ## re-read every source, ignoring checkpoints
+	docker compose exec rag-ingest python -m rag.knowledge.ingest --once --full
+
+rag-inspect:   ## browse the index:  make rag-inspect RAG_ARGS="chunks local:Resume.pdf"
+	uv run scripts/inspect_index.py $(RAG_ARGS)
+
+rag-eval:      ## retrieval quality on rag/eval/questions.jsonl (recall@k, MRR)
+	cd rag && uv run --all-packages python -m rag.knowledge.evaluate eval/questions.jsonl
+
+ASK_ARGS ?= 
+ask:           ## ask the knowledge base:  make ask Q="how do I rotate the API key?"
+	uv run scripts/ask.py ${ASK_ARGS} "$(Q)"
 
 dashboard:     ## regenerate Grafana dashboard JSON
 	uv run monitoring/grafana/build_dashboard.py

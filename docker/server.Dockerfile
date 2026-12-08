@@ -18,6 +18,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=serve/pyproject.toml,target=serve/pyproject.toml \
     --mount=type=bind,source=agents/pyproject.toml,target=agents/pyproject.toml \
+    --mount=type=bind,source=rag/pyproject.toml,target=rag/pyproject.toml \
     uv sync --frozen --no-dev --package serve --no-install-workspace
 
 # 2) The code (changes often, cheap layer).

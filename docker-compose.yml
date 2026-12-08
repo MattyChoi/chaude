@@ -10,6 +10,7 @@ x-gpu: &gpu
             capabilities: [gpu, utility, compute]
 
 services:
+  # ---------------------------------------------------------------- inference
   llama-server:
     image: ${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda}
     <<: *gpu
@@ -82,6 +83,7 @@ services:
   #   ports:
   #     - "11435:11434"
 
+  # ------------------------------------------------------------- agent swarm
   agents:
     build:
       context: .
@@ -95,6 +97,7 @@ services:
       MAX_REVISIONS: ${AGENT_MAX_REVISIONS:-2}
       ENABLE_THINKING: ${AGENT_ENABLE_THINKING:-false}
       WORKSPACE_DIR: /workspace
+      RAG_URL: http://rag-api:8300              # researcher's search_knowledge tool
     volumes:
       - ./workspace:/workspace
     ports:
@@ -102,13 +105,74 @@ services:
     depends_on:
       - ollama-shim
 
+  # --------------------------------------------------- knowledge retrieval (RAG)
+  # Vector database: dense + BM25 vectors per chunk, ACLs and metadata as payload.
+  qdrant:
+    image: ${QDRANT_IMAGE:-qdrant/qdrant:v1.20.2}
+    restart: unless-stopped
+    volumes:
+      - qdrant-data:/qdrant/storage
+    ports:
+      - "127.0.0.1:6333:6333"                  # REST + web dashboard at /dashboard (localhost only)
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+
+  # Query side: hybrid retrieval + rerank + cited answers; OpenAI-compatible at /v1
+  rag-api:
+    build:
+      context: .
+      dockerfile: docker/rag.Dockerfile
+    restart: unless-stopped
+    env_file: [{path: .env, required: false}]  # connector settings + RAG_* tuning
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      LLM_BASE_URL: http://ollama-shim:11434/v1  # answers go through the shim (metered)
+      MODEL_ALIAS: ${MODEL_ALIAS}
+      RAG_GROUPS_FILE: /secrets/rag-groups.json
+    volumes:
+      - rag-models:/cache/fastembed
+      - ./secrets:/secrets:ro
+    ports:
+      - "127.0.0.1:8300:8300"
+    depends_on:
+      qdrant:
+        condition: service_healthy
+      ollama-shim:
+        condition: service_started
+
+  # Ingest side: connectors -> chunk -> embed -> index, every RAG_SYNC_INTERVAL seconds
+  rag-ingest:
+    build:
+      context: .
+      dockerfile: docker/rag.Dockerfile
+    restart: unless-stopped
+    command: ["python", "-m", "rag.knowledge.ingest", "--loop"]
+    env_file: [{path: .env, required: false}]
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      LOCAL_KNOWLEDGE_DIR: /data/knowledge
+      RAG_STATE_DIR: /state
+      GDRIVE_SERVICE_ACCOUNT_FILE: /secrets/gdrive-service-account.json
+    volumes:
+      - ./knowledge:/data/knowledge:ro          # drop docs here: md, txt, html, pdf
+      - ./secrets:/secrets:ro
+      - rag-models:/cache/fastembed
+      - rag-state:/state                        # sync checkpoints
+    depends_on:
+      qdrant:
+        condition: service_healthy
+
   open-webui:
     image: ghcr.io/open-webui/open-webui:main     # pin a release tag once it works
     restart: unless-stopped
     environment:
       # Talk to the shim's OpenAI-compatible API, inside the compose network
-      OPENAI_API_BASE_URL: http://ollama-shim:11434/v1
-      OPENAI_API_KEY: sk-local                    # any value; nothing checks it
+      OPENAI_API_BASE_URLS: http://ollama-shim:11434/v1;http://rag-api:8300/v1
+      OPENAI_API_KEYS: sk-local;sk-local       # any values; nothing checks them
+      ENABLE_FORWARD_USER_INFO_HEADERS: "true" # sends X-OpenWebUI-User-Email -> RAG permission filtering
       ENABLE_OLLAMA_API: "false"                  # otherwise the model can show up twice
       WEBUI_SECRET_KEY: ${WEBUI_SECRET_KEY}
     volumes:
@@ -158,3 +222,6 @@ volumes:
   prometheus-data:
   grafana-data:
   workspace:
+  rag-models:
+  rag-state:
+  qdrant-data:
