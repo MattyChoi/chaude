@@ -13,7 +13,7 @@ requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["serve"]
+packages = ["serve", "agents", "rag"]
 
 [tool.ruff]
 line-length = 100
@@ -45,4 +45,5 @@ dev = [
 members = [
     "serve",
     "agents",
+    "rag",
 ]
