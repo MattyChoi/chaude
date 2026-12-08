@@ -1,6 +1,10 @@
 logs.md
 models/
-workspace/
+!models/.gitkeep
+workspace/*
+!workspace/.gitkeep
+knowledge/*
+!knowledge/README.md
 playground/
 secrets/
 .venv/

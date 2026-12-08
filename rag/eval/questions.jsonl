@@ -1,0 +1,2 @@
+{"question": "Which file types can I put in the knowledge folder?", "expected": ["local:README.md"]}
+{"question": "How often does the ingest worker check for new documents?", "expected": ["local:README.md"]}

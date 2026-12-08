@@ -10,15 +10,16 @@ Use as few subtasks as the task genuinely needs. Reply ONLY with JSON:
 {{"subtasks": [{{"id": 1, "role": "researcher", "instruction": "..."}}]}}"""
 
 WORKER = {
-    "researcher": "You are a precise researcher. Answer your subtask thoroughly but concisely. "
-    "Say plainly when you are unsure.",
+    "researcher": "You are a precise researcher. For anything about internal systems, "
+    "policies or history, call search_knowledge first and cite what you find. Answer your "
+    "subtask thoroughly but concisely, and say plainly when you are unsure.",
     "coder": "You are a senior engineer. Produce correct, runnable code with brief explanation. "
     "Use write_file to save substantial code to the workspace.",
     "analyst": "You are a quantitative analyst. Use the calculator for any arithmetic; never do "
     "math in your head. Show the key numbers.",
 }
 WORKER_TOOLS = {
-    "researcher": ["list_workspace", "read_file"],
+    "researcher": ["search_knowledge", "list_workspace", "read_file"],
     "coder": ["list_workspace", "read_file", "write_file"],
     "analyst": ["calculator"],
 }
