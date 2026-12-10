@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "fetch-docs": {
+      "url": "http://my-docs-mcp:8000/mcp",
+      "transport": "streamable_http"
+    },
+    "github": {
+      "command": "github-mcp-server",
+      "args": ["stdio"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "replace-me" },
+      "transport": "stdio",
+      "approve": true
+    }
+  }
+}

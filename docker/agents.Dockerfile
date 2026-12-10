@@ -21,6 +21,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 WORKDIR /app
 COPY agents/swarm agents/swarm
+COPY agents/skills agents/skills
 COPY agents/server.py agents/run_task.py agents/
 
 EXPOSE 8200

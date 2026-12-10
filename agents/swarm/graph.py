@@ -2,7 +2,8 @@
 LangGraph agent swarm.
 
     planner ──Send──▶ worker (researcher | coder | analyst) X N in parallel
-                        │
+                        │   (each worker: tool loop with search/load of extra tools,
+                        │    delegation to helpers, compaction of long conversations)
                         ▼
                     synthesizer ◀──── revise ───┐
                         │                       │
@@ -24,19 +25,22 @@ import operator
 import re
 from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
-from langchain_core.language_models import LanguageModelInput
+from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_core.runnables import Runnable
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
 from pydantic import BaseModel, Field, ValidationError
 
 from agents.swarm.common import MAX_REVISIONS, MAX_TOOL_STEPS, MAX_WORKERS
+from agents.swarm.compaction import compact
+from agents.swarm.context import ctx_from, worker_state
 from agents.swarm.llm import make_llm
 from agents.swarm.metrics import REVISIONS, TOOL_CALLS, record_llm, track_node
-from agents.swarm.tasks import CRITIC, PLANNER, SYNTH, WORKER, WORKER_TOOLS
-from agents.swarm.tools import ALL_TOOLS
+from agents.swarm.registry import REGISTRY, starting_tools
+from agents.swarm.tasks import COMMON_RULES, CRITIC, PLANNER, SYNTH, WORKER
+from agents.swarm.tools import IMAGE_MARKER, memory_snippet, skills_snippet
 
 Role = Literal["researcher", "coder", "analyst"]
 
@@ -84,25 +88,90 @@ def _parse_json(text: str) -> dict[str, Any]:
     return parsed
 
 
+def worker_prompt(role: str) -> str:
+    prompt = WORKER[role] + COMMON_RULES
+    if skills := skills_snippet():
+        prompt += f"\n\nSkills (call load_skill before doing one of these):\n{skills}"
+    if memory := memory_snippet():
+        prompt += f"\n\nThings remembered from earlier runs:\n{memory}"
+    return prompt
+
+
+def _summarize(msgs: list[BaseMessage]) -> str:
+    reply = make_llm(temperature=0.2, max_tokens=800).invoke(msgs)
+    return str(reply.content)
+
+
 def _run_tool_loop(
-    llm: Runnable[LanguageModelInput, AIMessage], messages: list[BaseMessage], node: str
+    base_llm: BaseChatModel, messages: list[BaseMessage], node: str, cfg: RunnableConfig
 ) -> str:
+    """Call the model, run the tools it asks for, repeat. cfg carries the run id and this
+    worker's scratch dict; load_tools adds names to its active list and we re-bind the model."""
+    ws = worker_state(cfg)
+    ctx = ctx_from(cfg)
+    bound: list[str] | None = None
+    llm = None
     for _ in range(MAX_TOOL_STEPS):
-        reply: AIMessage = llm.invoke(messages)
+        # attach necessary tools to llm
+        if llm is None or bound != ws["active"]:  # first step, or load_tools enabled more
+            bound = list(ws["active"])
+            llm = base_llm.bind_tools([REGISTRY[n] for n in bound if n in REGISTRY])
+
+        # compact the messages if too long
+        messages[:] = compact(messages, _summarize)
+
+        # get reply
+        reply = llm.invoke(messages)
+        assert isinstance(reply, AIMessage)
         record_llm(node, reply)
         messages.append(reply)
         if not reply.tool_calls:
             return str(reply.content)
+
+        # If reply.tool_calls, run each tool and add the results to the messages
+        images: list[tuple[str, str]] = []
         for tc in reply.tool_calls:
-            tool = ALL_TOOLS.get(tc["name"])
+            tool_name = tc["name"]
+            tool = REGISTRY.get(tool_name) if tool_name in ws["active"] else None
             try:
-                out = tool.invoke(tc["args"]) if tool else f"unknown tool {tc['name']}"
-                TOOL_CALLS.labels(tc["name"], "ok" if tool else "unknown").inc()
-            except Exception as e:  # tool errors go back to the model
-                out = f"ERROR: {e}"
-                TOOL_CALLS.labels(tc["name"], "error").inc()
-            messages.append(ToolMessage(content=str(out), tool_call_id=tc["id"] or tc["name"]))
+                if tool is None:
+                    out, status = (
+                        f"tool {tool_name} is not enabled; use search_tools and load_tools",
+                        "unknown",
+                    )
+                else:
+                    out, status = str(tool.invoke(tc["args"], config=cfg)), "ok"
+            except Exception as e:  # tool errors go back to the model so it can fix its call
+                out, status = f"ERROR: {e}", "error"
+            TOOL_CALLS.labels(tool_name, status).inc()
+            ctx.log("tool", node=node, tool=tool_name, status=status)
+            if out.startswith(IMAGE_MARKER):
+                label = f"Image {len(images) + 1} ({tool_name} {tc['args'].get('path', '')})"
+                images.append((label, out.removeprefix(IMAGE_MARKER)))
+                out = f"{label} loaded; it is attached after this turn's tool results."
+            messages.append(ToolMessage(content=out, tool_call_id=tc["id"] or tool_name))
+        for label, url in images:  # OpenAI-style image input; needs a vision model + mmproj
+            messages.append(
+                HumanMessage(
+                    content=[
+                        {"type": "text", "text": f"{label}:"},
+                        {"type": "image_url", "image_url": {"url": url}},
+                    ]
+                )
+            )
     return str(messages[-1].content) + "\n\n(stopped: tool step limit reached)"
+
+
+def run_worker(role: str, instruction: str, task: str, run_id: str, depth: int = 0) -> str:
+    """One worker's whole job: used by the worker node and by the delegate tool."""
+    llm = make_llm(temperature=0.6, max_tokens=2048)
+    ws = {"active": starting_tools(role, depth), "depth": depth, "task": task, "role": role}
+    cfg: RunnableConfig = {"configurable": {"run_id": run_id, "worker": ws}}
+    msgs: list[BaseMessage] = [
+        SystemMessage(worker_prompt(role)),
+        HumanMessage(f"Overall task: {task}\n\nYour subtask: {instruction}"),
+    ]
+    return _run_tool_loop(llm, msgs, f"worker:{role}", cfg)
 
 
 # -------------------------------------------------------------------- nodes
@@ -119,25 +188,11 @@ def planner(state: SwarmState) -> dict[str, Any]:
         return {"subtasks": subtasks, "revisions": 0, "results": []}
 
 
-def fan_out(state: SwarmState) -> list[Send]:
-    return [Send("worker", {"task": state["task"], "subtask": s}) for s in state["subtasks"]]
-
-
-def worker(state: WorkerState) -> dict[str, Any]:
+def worker(state: WorkerState, config: RunnableConfig) -> dict[str, Any]:
     sub = state["subtask"]
     role = sub["role"]
     with track_node(f"worker:{role}", worker=True):
-        llm = make_llm(temperature=0.6, max_tokens=2048)
-        tools = [ALL_TOOLS[n] for n in WORKER_TOOLS[role]]
-        llm_with_tools = llm.bind_tools(tools)
-        msgs: list[BaseMessage] = [
-            SystemMessage(WORKER[role]),
-            HumanMessage(
-                f"Overall task: {state['task']}\n\n"
-                f"Your subtask (#{sub['id']}): {sub['instruction']}"
-            ),
-        ]
-        out = _run_tool_loop(llm_with_tools, msgs, f"worker:{role}")
+        out = run_worker(role, sub["instruction"], state["task"], ctx_from(config).run_id)
         return {
             "results": [
                 {"id": sub["id"], "role": role, "instruction": sub["instruction"], "output": out}
@@ -145,7 +200,7 @@ def worker(state: WorkerState) -> dict[str, Any]:
         }
 
 
-def synthesizer(state: SwarmState) -> dict[str, Any]:
+def synthesizer(state: SwarmState, config: RunnableConfig) -> dict[str, Any]:
     with track_node("synthesizer"):
         llm = make_llm(temperature=0.4, max_tokens=4096)
         parts = "\n\n".join(
@@ -153,6 +208,10 @@ def synthesizer(state: SwarmState) -> dict[str, Any]:
             for r in sorted(state["results"], key=lambda r: r["id"])
         )
         prompt = f"Original task:\n{state['task']}\n\nTeam results:\n{parts}"
+        open_items = [t["content"] for t in ctx_from(config).todos if t["status"] != "done"]
+        if open_items:
+            prompt += "\n\nTodo items the team did not finish (mention them):\n- "
+            prompt += "\n- ".join(open_items)
         if feedback := state.get("feedback"):
             prompt += (
                 f"\n\nPrevious draft:\n{state.get('draft', '')}"
@@ -188,13 +247,21 @@ def after_critic(state: SwarmState) -> str:
     return END if state.get("final") else "synthesizer"
 
 
+def fan_out(state: SwarmState) -> list[Send]:
+    return [Send("worker", {"task": state["task"], "subtask": s}) for s in state["subtasks"]]
+
+
 # -------------------------------------------------------------------- graph
 def build_graph() -> CompiledStateGraph[SwarmState, None, SwarmInput, SwarmState]:
     g = StateGraph(SwarmState, input_schema=SwarmInput)
+
+    # Add nodes for each role
     g.add_node("planner", planner)
     g.add_node("worker", worker)
     g.add_node("synthesizer", synthesizer)
     g.add_node("critic", critic)
+
+    # Add edges of the flow through each node
     g.add_edge(START, "planner")
     g.add_conditional_edges("planner", fan_out, ["worker"])
     g.add_edge("worker", "synthesizer")

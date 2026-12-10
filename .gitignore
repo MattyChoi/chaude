@@ -12,3 +12,5 @@ secrets/
 **/__pycache__/
 .git/
 .env
+mcp/mcp.json
+.agent-state/
