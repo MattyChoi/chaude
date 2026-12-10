@@ -17,6 +17,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=serve/pyproject.toml,target=serve/pyproject.toml \
     --mount=type=bind,source=agents/pyproject.toml,target=agents/pyproject.toml \
     --mount=type=bind,source=rag/pyproject.toml,target=rag/pyproject.toml \
+    --mount=type=bind,source=sandbox/pyproject.toml,target=sandbox/pyproject.toml \
+    --mount=type=bind,source=browser/pyproject.toml,target=browser/pyproject.toml \
     uv sync --frozen --no-dev --package rag --no-install-workspace
 
 WORKDIR /app

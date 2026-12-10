@@ -1,9 +1,9 @@
 """Load tools from MCP servers listed in mcp.json (the format Claude Desktop uses).
 
     {"mcpServers": {
-        "docs":   {"url": "http://my-docs-mcp:8000/mcp", "transport": "streamable_http"},
-        "github": {"command": "github-mcp-server", "args": ["stdio"], "transport": "stdio",
-                   "approve": true}
+        "docs":   { "url": "http://my-docs-mcp:8000/mcp", "transport": "streamable_http"},
+        "github": { "command": "github-mcp-server", "args": ["stdio"], "transport": "stdio",
+                    "approve": true}
     }}
 
 MCP tools are async; the swarm's tool loop is synchronous, so each one is wrapped in a sync

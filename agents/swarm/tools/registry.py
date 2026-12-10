@@ -15,10 +15,13 @@ from langchain_core.tools import BaseTool, tool
 
 from agents.swarm.common import MAX_DELEGATIONS
 from agents.swarm.context import ctx_from, worker_state
-from agents.swarm.mcp_tools import load_mcp_tools
-from agents.swarm.scheduler import SCHEDULE_TOOLS
 from agents.swarm.tasks import CORE_TOOLS, WORKER_TOOLS
-from agents.swarm.tools import BASE_TOOLS
+from agents.swarm.tools.base import BASE_TOOLS
+from agents.swarm.tools.browser import BROWSER_TOOLS
+from agents.swarm.tools.mcp import load_mcp_tools
+from agents.swarm.tools.sandbox import SANDBOX_TOOLS
+from agents.swarm.tools.scheduler import SCHEDULE_TOOLS
+from agents.swarm.tools.web import WEB_TOOLS
 
 
 @tool
@@ -72,6 +75,9 @@ def delegate(role: str, instruction: str, config: RunnableConfig) -> str:
 
 REGISTRY: dict[str, BaseTool] = {
     **BASE_TOOLS,
+    **SANDBOX_TOOLS,
+    **WEB_TOOLS,
+    **BROWSER_TOOLS,
     **SCHEDULE_TOOLS,
     "search_tools": search_tools,
     "load_tools": load_tools,

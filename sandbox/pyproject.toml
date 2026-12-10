@@ -1,0 +1,15 @@
+[project]
+name = "sandbox"
+version = "0.1.0"
+description = "Isolated code-execution service for the agent swarm (Step 12)"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    # Libraries agents may import in run_python. The sandbox has no internet, so
+    # anything else must be added here and the image rebuilt.
+    "numpy>=2",
+    "pandas>=2.2",
+    "matplotlib>=3.9",
+    "pytest>=8",
+]

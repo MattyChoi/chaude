@@ -26,10 +26,10 @@ from fastapi.responses import Response, StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel
 
-from agents.swarm import scheduler
 from agents.swarm.context import RunContext, get_run, new_run, run_config
 from agents.swarm.graph import build_graph
 from agents.swarm.metrics import RUN_DUR, RUNS
+from agents.swarm.tools import scheduler
 
 app = FastAPI(title="qwen-swarm")
 graph = build_graph()

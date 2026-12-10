@@ -2,7 +2,7 @@
 
 Claude-style tools here: precise edits, file search, PDFs and images, a todo list, asking
 the user, long-term memory and skills. Tools that need other services live in their own
-modules (sandbox_tools, web, browser_tools, scheduler, mcp_tools).
+modules in this package (sandbox, web, browser, scheduler, mcp).
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from langchain_core.tools import tool
 
 from agents.swarm.context import ctx_from
 
-_REPO = Path(__file__).resolve().parents[2]
+_REPO = Path(__file__).resolve().parents[3]
 WORKSPACE = Path(os.environ.get("WORKSPACE_DIR", _REPO / "workspace")).resolve()
 WORKSPACE = Path(os.environ.get("WORKSPACE_DIR", "./workspace")).resolve()
 WORKSPACE.mkdir(parents=True, exist_ok=True)

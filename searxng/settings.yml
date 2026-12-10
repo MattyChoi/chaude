@@ -1,0 +1,13 @@
+# SearXNG settings for the agent swarm's web_search tool.
+# Only the agents container talks to it (no published port), so the bot limiter is off
+# and the JSON API is on.
+use_default_settings: true
+server:
+  secret_key: "change-me-in-.env"   # overridden by SEARXNG_SECRET in docker-compose.yml
+  limiter: false
+  image_proxy: false
+search:
+  safe_search: 1
+  formats:
+    - html
+    - json

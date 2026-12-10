@@ -18,6 +18,8 @@ services:
     environment:
       LLAMA_CACHE: /models
       HF_TOKEN: ${HF_TOKEN:-}
+      # Load the model's vision projector (mmproj, auto-downloaded with -hf) only when vision is on.
+      LLAMA_ARG_MMPROJ_AUTO: ${VISION_ENABLED:-false}
     volumes:
       - ./models:/models
     # no ports: -> only accessible by other containers
@@ -25,7 +27,6 @@ services:
       --host 0.0.0.0 --port 8080
       -hf ${HF_MODEL}
       --alias ${MODEL_ALIAS}
-      --no-mmproj
       -ngl 999
       -fa on
       -c ${CTX_SIZE:-32768}
@@ -97,13 +98,75 @@ services:
       MAX_REVISIONS: ${AGENT_MAX_REVISIONS:-2}
       ENABLE_THINKING: ${AGENT_ENABLE_THINKING:-false}
       WORKSPACE_DIR: /workspace
+      AGENT_STATE_DIR: /state                   # memory + schedules; never shared with the sandbox
       RAG_URL: http://rag-api:8300              # researcher's search_knowledge tool
+      SANDBOX_URL: http://sandbox:8400          # run_python / run_shell
+      SEARXNG_URL: http://searxng:8080          # web_search
+      BROWSER_URL: http://browser:8500          # browser_open / browser_act
+      MCP_CONFIG: /config/mcp.json              # optional; see mcp/README.md
+      VISION_ENABLED: ${VISION_ENABLED:-false}
+      AGENT_APPROVAL_MODE: ${AGENT_APPROVAL_MODE:-ask}
+      AGENT_APPROVE_TOOLS: ${AGENT_APPROVE_TOOLS:-schedule_task,browser_type}
+      AGENT_MAX_TOOL_STEPS: ${AGENT_MAX_TOOL_STEPS:-15}
+      AGENT_CONTEXT_BUDGET: ${AGENT_CONTEXT_BUDGET:-24000}
+      TZ: ${TZ:-UTC}
     volumes:
       - ./workspace:/workspace
+      - agent-state:/state
+      - ./mcp:/config:ro
     ports:
-      - "8200:8200"
+      - "127.0.0.1:8200:8200"                   # workers can run code: never expose to the LAN
+    networks: [default, sandbox-net]
     depends_on:
       - ollama-shim
+      - sandbox
+      - searxng
+      - browser
+
+  # Runs model-written code. Only reachable on sandbox-net, which has no route to the
+  # internet or to your other services. Everything else here limits the damage of bad code.
+  sandbox:
+    build:
+      context: .
+      dockerfile: docker/sandbox.Dockerfile
+    restart: unless-stopped
+    networks: [sandbox-net]
+    volumes:
+      - ./workspace:/workspace
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: 4g
+    cpus: 4
+    environment:
+      SANDBOX_MEMORY_MB: 2048
+      SANDBOX_MAX_TIMEOUT: 300
+
+  # Self-hosted metasearch for web_search. No published port: only the agents use it.
+  searxng:
+    image: ${SEARXNG_IMAGE:-searxng/searxng:latest}
+    restart: unless-stopped
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET:-change-me}
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+
+  # Headless Chromium for pages that need JavaScript or clicking. It blocks requests to
+  # private addresses itself, so pages can't reach your internal services through it.
+  browser:
+    build:
+      context: .
+      dockerfile: docker/browser.Dockerfile
+    restart: unless-stopped
+    volumes:
+      - ./workspace:/workspace                # screenshots land in workspace/screenshots
+    shm_size: 1gb
+    mem_limit: 2g
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
 
   # --------------------------------------------------- knowledge retrieval (RAG)
   # Vector database: dense + BM25 vectors per chunk, ACLs and metadata as payload.
@@ -217,6 +280,7 @@ services:
     depends_on: [prometheus]
 
 volumes:
+  agent-state:
   ollama-data:
   open-webui-data:
   prometheus-data:
@@ -225,3 +289,7 @@ volumes:
   rag-models:
   rag-state:
   qdrant-data:
+
+networks:
+  sandbox-net:
+    internal: true    # no internet access for anything attached only to this network

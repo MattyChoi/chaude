@@ -46,6 +46,8 @@ members = [
     "serve",
     "agents",
     "rag",
+    "sandbox",
+    "browser",
 ]
 
 [tool.pytest.ini_options]

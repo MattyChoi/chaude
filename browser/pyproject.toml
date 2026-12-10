@@ -1,0 +1,10 @@
+[project]
+name = "browser"
+version = "0.1.0"
+description = "Headless browser service (Playwright) for the agent swarm (Step 12)"
+requires-python = ">=3.12"
+dependencies = [
+    "playwright>=1.50",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+]

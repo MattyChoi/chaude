@@ -31,4 +31,11 @@ curl -fsS "localhost:${WEBUI_PORT:-3001}/health" >/dev/null && pass "open-webui 
 
 echo "Agents"
 curl -fsS localhost:8200/health >/dev/null && pass "swarm service → POST http://localhost:8200/run" || fail "agents"
+# The tool services have no published ports; check them from inside the agents container.
+probe() { docker compose exec -T agents python -c "import urllib.request,sys; urllib.request.urlopen(sys.argv[1], timeout=5)" "$1" 2>/dev/null; }
+probe http://sandbox:8400/health && pass "code sandbox" || fail "sandbox"
+probe "http://searxng:8080/search?q=test&format=json" && pass "web search (SearXNG)" || fail "searxng (check searxng/settings.yml enables json)"
+probe http://browser:8500/health && pass "headless browser" || fail "browser"
+docker compose exec -T sandbox python -c "import urllib.request; urllib.request.urlopen('https://pypi.org', timeout=5)" 2>/dev/null \
+  && fail "sandbox can reach the internet (it must not)" || pass "sandbox is offline, as intended"
 echo "All good."

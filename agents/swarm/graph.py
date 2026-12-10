@@ -38,9 +38,9 @@ from agents.swarm.compaction import compact
 from agents.swarm.context import ctx_from, worker_state
 from agents.swarm.llm import make_llm
 from agents.swarm.metrics import REVISIONS, TOOL_CALLS, record_llm, track_node
-from agents.swarm.registry import REGISTRY, starting_tools
 from agents.swarm.tasks import COMMON_RULES, CRITIC, PLANNER, SYNTH, WORKER
-from agents.swarm.tools import IMAGE_MARKER, memory_snippet, skills_snippet
+from agents.swarm.tools.base import IMAGE_MARKER, memory_snippet, skills_snippet
+from agents.swarm.tools.registry import REGISTRY, starting_tools
 
 Role = Literal["researcher", "coder", "analyst"]
 

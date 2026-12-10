@@ -194,8 +194,12 @@ def main():
 
         tc = TestClient(agents.server.app)
         r = tc.post("/run?stream=true", json={"task": "x"})
-        nodes = [next(iter(json.loads(line))) for line in r.text.splitlines()]
+        lines = [json.loads(line) for line in r.text.splitlines()]
+        assert "run_id" in lines[0] and lines[-1]["result"]["final"], lines[-1]
+        nodes = [next(iter(x["update"])) for x in lines if "update" in x]
         assert nodes[0] == "planner" and nodes.count("worker") == 3 and nodes[-1] == "critic", nodes
+        assert any(x.get("event", {}).get("kind") == "tool" for x in lines)
+        assert tc.get(f"/runs/{lines[0]['run_id']}").json()["status"] == "done"
         mt = tc.get("/metrics").text
         assert 'agent_node_runs_total{node="worker:analyst",status="ok"}' in mt
         assert 'agent_tool_calls_total{status="ok",tool="calculator"}' in mt

@@ -1,4 +1,4 @@
-.PHONY: setup lock up down logs models use-model lint fmt types test image serve swarm clean-wsp rag rag-sync rag-full-sync rag-eval rag-inspect ask dashboard smoke bench nospec spec
+.PHONY: setup lock up down logs models use-model lint fmt types test image serve swarm clean-wsp rag rag-sync rag-full-sync rag-eval rag-inspect ask dashboard smoke bench nospec spec tools chat
 
 setup:         ## one-time: create .venv with every service's deps + dev tools (from uv.lock)
 	uv sync --all-packages
@@ -47,6 +47,12 @@ serve:  ## uvicorn server
 	cd serve && UPSTREAM_URL=http://localhost:8080 uv run uvicorn app:app --port 11434
 
 PROMPT := "Explain how MTP speculative decoding works, estimate the expected tokens per verify step at 75% acceptance with 3 drafts, and write a Python function that computes it."
+tools:         ## build and start the agent tool services (sandbox, searxng, browser, agents)
+	docker compose up -d --build sandbox searxng browser agents
+
+chat:          ## start Open WebUI → http://localhost:3001
+	docker compose up -d open-webui
+
 swarm:         ## run a demo task through the agent swarm
 	uv run agents/run_task.py $(PROMPT)
 
