@@ -7,7 +7,11 @@ Open WebUI (or any OpenAI client) sees two extra models:
 
 When a swarm worker asks a question (ask_user) or a tool needs approval, the question is sent
 as the assistant's reply and the run keeps waiting. The user's next message in the same chat
-is delivered to the run as the answer, and the reply streams the rest of the run.
+is delivered to the run as the answer, and the reply streams the rest of the run. A message
+that starts with /quick, /kb or /swarm skips the question instead, as does one the answer
+check (router.answers_question) judges to be a new request. Once a question has
+timed out (AGENT_ASK_TIMEOUT) the next message is routed as usual, after the earlier run's
+result if it finished in the meantime.
 """
 
 from __future__ import annotations
@@ -30,13 +34,15 @@ from prometheus_client import Counter
 from agents.router import (
     Route,
     _text,
+    answers_question,
+    is_openwebui_task,
     last_user_index,
     last_user_msg,
     route_message,
     strip_override,
 )
 from agents.swarm.common import BASE_URL, MODEL
-from agents.swarm.context import RunContext, get_run
+from agents.swarm.context import Question, RunContext, get_run
 
 AUTO_MODEL = f"{MODEL}-auto"
 SWARM_MODEL = f"{MODEL}-swarm"
@@ -138,7 +144,10 @@ async def follow_run(key: str, run: ChatRun) -> AsyncIterator[str | None]:
         if pending:
             run.question_id = pending.id
             label = "Approval needed" if pending.kind == "approval" else "Question from the team"
-            yield f"\n**{label}:** {pending.text}\n\n_Reply in this chat to continue the run._"
+            yield (
+                f"\n**{label}:** {pending.text}\n\n_Reply in this chat to continue the run, "
+                "or start a message with /quick, /kb or /swarm to skip the question._"
+            )
             return  # the run keeps waiting; the next message answers it
         if ctx.status != "running":
             _CHATS.pop(key, None)
@@ -173,6 +182,37 @@ async def resume_reply(key: str, run: ChatRun, answer: str) -> AsyncIterator[str
         yield piece
 
 
+def open_question(run: ChatRun) -> Question | None:
+    """The question this chat was shown, while the run is still waiting on it."""
+    ctx = get_run(run.run_id)
+    if ctx is None or run.question_id is None:
+        return None
+    with ctx.lock:
+        return ctx.pending.get(run.question_id)
+
+
+def catch_up(key: str, run: ChatRun) -> str:
+    """What the user should know about an earlier run this chat stopped following: a timed-out
+    question, an expired run, or a result that finished unseen. Clears what it reports."""
+    timed_out = run.question_id is not None
+    run.question_id = None
+    ctx = get_run(run.run_id)
+    note = "_The team's question timed out, so it went ahead without an answer._\n\n"
+    if ctx is None:
+        _CHATS.pop(key, None)
+        expired = "_The earlier agent run expired before its result was shown._\n\n"
+        return expired if timed_out else ""
+    if ctx.status == "running":  # keep following it: its result is shown on a later message
+        return note if timed_out else ""
+    _CHATS.pop(key, None)
+    result = ctx.result or {}
+    if "error" in result:
+        body = f"The earlier agent run failed: {result['error']}"
+    else:
+        body = f"**Result of the earlier agent run:**\n\n{result.get('final') or '(no answer)'}"
+    return (note if timed_out else "") + body + "\n\n* * *\n\n"
+
+
 # ------------------------------------------------------- upstream streaming
 async def stream_upstream(
     url: str, payload: dict[str, Any], headers: dict[str, str]
@@ -205,15 +245,30 @@ def passthrough(body: dict[str, Any], model: str, messages: list[dict[str, Any]]
 async def answer(request: Request, body: dict[str, Any]) -> AsyncIterator[str | None]:
     messages: list[dict[str, Any]] = body.get("messages") or []
     key = chat_key(request, messages)
-    pending = _CHATS.get(key)
-    if pending and pending.question_id:  # the user is answering the team's question
-        CHAT_ROUTES.labels("task", "pending").inc()
-        async for piece in resume_reply(key, pending, last_user_msg(messages)):
-            yield piece
-        return
+    text = last_user_msg(messages)
+    run = _CHATS.get(key)
+    if run and not is_openwebui_task(text):  # Open WebUI's title calls never touch the run
+        if q := open_question(run):
+            is_answer, source = await asyncio.to_thread(answers_question, q.text, q.kind, text)
+            if is_answer:
+                CHAT_ROUTES.labels("task", "pending").inc()
+                async for piece in resume_reply(key, run, text):
+                    yield piece
+                return
+            if ctx := get_run(run.run_id):
+                ctx.skip(q.id)
+            run.question_id = None
+            why = (
+                "Skipped the question"
+                if source == "override"
+                else "This didn't look like an answer to the question, so it was skipped"
+            )
+            yield f"_{why}; the run goes ahead without an answer._\n\n"
+        elif note := catch_up(key, run):
+            yield note
 
     forced: Route | None = "task" if body.get("model") == SWARM_MODEL else None
-    routed = route_message(messages, forced)
+    routed = await asyncio.to_thread(route_message, messages, forced)
     if routed.route == "knowledge" and not RAG_URL:
         routed.route, routed.source = "quick", "fallback"
     CHAT_ROUTES.labels(routed.route, routed.source).inc()

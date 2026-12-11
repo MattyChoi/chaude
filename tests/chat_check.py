@@ -35,7 +35,7 @@ from langchain_core.messages import AIMessage  # noqa: E402
 import agents.swarm.graph as graph  # noqa: E402
 from agents import chat, router  # noqa: E402
 from agents.swarm import context  # noqa: E402
-from agents.swarm.tasks import CRITIC, PLANNER, REVIEW, ROUTER, SYNTH  # noqa: E402
+from agents.swarm.tasks import ANSWER_CHECK, CRITIC, PLANNER, REVIEW, ROUTER, SYNTH  # noqa: E402
 
 
 class Scripted:
@@ -52,6 +52,7 @@ class Scripted:
         system = messages[0].content
         for name, prompt in (
             ("router", ROUTER),
+            ("answer_check", ANSWER_CHECK),
             ("planner", PLANNER),
             ("review", REVIEW),
             ("synth", SYNTH),
@@ -249,6 +250,93 @@ def main() -> None:
     assert len(started) == 1  # the answer went to the waiting run; no new run started
     assert "chat-42" not in chat._CHATS
     print("ok  swarm in chat: progress streamed, question asked, answer resumes the same run")
+
+    # ------------------------------------- endpoints: the user ignores the question
+    def ask_in(chat_id: str) -> tuple[dict[str, str], list[dict[str, str]], context.RunContext]:
+        hdr = {"X-OpenWebUI-Chat-Id": chat_id}
+        messages = msgs("Build a CSV tool")
+        body = {"model": "qwen4-swarm", "stream": True, "messages": messages}
+        text, _ = sse_text(tc.post("/v1/chat/completions", json=body, headers=hdr).text)
+        assert "Which Python version?" in text, text
+        ctx = context.get_run(chat._CHATS[chat_id].run_id)
+        assert ctx is not None, f"no run registered for {chat_id}"
+        history = [*messages, {"role": "assistant", "content": text}]
+        return hdr, history, ctx
+
+    def wait_done(ctx: context.RunContext) -> None:
+        for _ in range(100):
+            if ctx.status != "running":
+                return
+            time.sleep(0.05)
+        raise AssertionError("run never finished")
+
+    def say(hdr, history, text):
+        body = {"model": "qwen4-auto", "stream": True, "messages": [*history, *msgs(text)]}
+        return sse_text(tc.post("/v1/chat/completions", json=body, headers=hdr).text)[0]
+
+    runs_before = len(started)
+    context.ASK_TIMEOUT = 0.2
+    hdr, history, ctx = ask_in("chat-43")
+    wait_done(ctx)  # nobody answered: the team went ahead without one
+    text = say(hdr, history, "thanks!")
+    assert "timed out" in text and "Built for Python None" in text, text
+    assert text.endswith("Hello world"), text  # the new message is answered, not swallowed
+    assert "chat-43" not in chat._CHATS and len(started) == runs_before + 1
+    print("ok  ignored question: timeout noted, earlier result shown, new message still answered")
+
+    context.ASK_TIMEOUT = 600
+    hdr, history, ctx = ask_in("chat-44")
+    text = say(hdr, history, "### Task: Generate a concise title for this chat")
+    assert text == "Hello world" and ctx.pending, text  # Open WebUI's title call isn't an answer
+    text = say(hdr, history, "/quick what's 2+2")
+    assert "Skipped" in text and text.endswith("Hello world"), text
+    assert upstream[-1][1]["messages"][-1]["content"] == "what's 2+2"
+    wait_done(ctx)
+    assert ctx.result == {"final": "Built for Python None"}  # the run got no answer
+    text = say(hdr, history, "thanks!")
+    assert "Built for Python None" in text and text.endswith("Hello world"), text
+    assert "chat-44" not in chat._CHATS
+    print("ok  override skips the question; Open WebUI task calls never answer it")
+
+    # ------------------------------- is the reply an answer? rules, classifier, fallback
+    q = "Which Python version should the CLI target?"
+    long_reply = "Please target Python 3.12 since that is what our servers run"
+    llm = Scripted({"answer_check": ['{"answers_question": false}']})
+    router.make_llm = llm
+    assert router.answers_question(q, "question", "3.12") == (True, "rule")
+    assert router.answers_question(q, "question", "/kb who owns billing?") == (False, "override")
+    assert router.answers_question("Allow run_shell?", "approval", long_reply) == (True, "rule")
+    assert llm.calls == []  # short replies, overrides and approvals never call the model
+    assert router.answers_question(q, "question", long_reply) == (False, "classifier")
+    assert llm.calls == ["answer_check"]
+    router.make_llm = Scripted({"answer_check": ['{"answers_question": true}']})
+    assert router.answers_question(q, "question", long_reply) == (True, "classifier")
+    router.make_llm = Scripted({"answer_check": ["garbage"]})
+    assert router.answers_question(q, "question", long_reply) == (True, "fallback")
+    print("ok  answer check: rules first, classifier for long replies, any failure = an answer")
+
+    hdr, history, ctx = ask_in("chat-46")
+    router.make_llm = Scripted(
+        {"answer_check": ['{"answers_question": false}'], "router": ['{"route": "quick"}']}
+    )
+    text = say(hdr, history, "Separate question: what is the capital of Australia?")
+    assert "didn't look like an answer" in text and text.endswith("Hello world"), text
+    wait_done(ctx)
+    assert ctx.result == {"final": "Built for Python None"}  # skipped, not answered
+
+    hdr, history, ctx = ask_in("chat-47")
+    router.make_llm = Scripted({"answer_check": ['{"answers_question": true}']})
+    text = say(hdr, history, "Target Python 3.12, which is what production runs")
+    assert "continuing" in text and text.endswith(
+        "Built for Python Target Python 3.12, which is what production runs"
+    ), text
+    print("ok  in chat: a new request skips the question, a long real answer resumes the run")
+
+    chat._CHATS["chat-45"] = chat.ChatRun("gone", question_id="q1")
+    text = say({"X-OpenWebUI-Chat-Id": "chat-45"}, [], "thanks!")
+    assert "expired" in text and text.endswith("Hello world"), text
+    assert "chat-45" not in chat._CHATS
+    print("ok  expired run: noted once, then the message is routed normally")
 
     task = chat.task_with_context(
         [

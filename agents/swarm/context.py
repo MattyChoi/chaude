@@ -81,6 +81,16 @@ class RunContext:
         self.log("answered", question_id=question_id)
         return True
 
+    def skip(self, question_id: str) -> bool:
+        """Wake the waiting worker with no answer, as if the question had timed out."""
+        with self.lock:
+            q = self.pending.get(question_id)
+        if not q:
+            return False
+        q.event.set()  # q.answer stays None
+        self.log("skipped", question_id=question_id)
+        return True
+
     def approve(self, tool: str, summary: str, force: bool = False) -> tuple[bool, str]:
         """Permission check before a side-effecting tool runs."""
         if not force and tool not in APPROVE_TOOLS:
