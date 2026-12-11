@@ -5,6 +5,9 @@ LangGraph agent swarm.
                         │   (each worker: tool loop with search/load of extra tools,
                         │    delegation to helpers, compaction of long conversations)
                         ▼
+                    review ──── gaps found ──Send──▶ worker (follow-ups, next round)
+                        │ enough / AGENT_MAX_ROUNDS reached
+                        ▼
                     synthesizer ◀──── revise ───┐
                         │                       │
                         ▼                       │
@@ -33,12 +36,12 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
 from pydantic import BaseModel, Field, ValidationError
 
-from agents.swarm.common import MAX_REVISIONS, MAX_TOOL_STEPS, MAX_WORKERS
+from agents.swarm.common import MAX_REVISIONS, MAX_ROUNDS, MAX_TOOL_STEPS, MAX_WORKERS
 from agents.swarm.compaction import compact
 from agents.swarm.context import ctx_from, worker_state
 from agents.swarm.llm import make_llm
-from agents.swarm.metrics import REVISIONS, TOOL_CALLS, record_llm, track_node
-from agents.swarm.tasks import COMMON_RULES, CRITIC, PLANNER, SYNTH, WORKER
+from agents.swarm.metrics import REVISIONS, ROUNDS, TOOL_CALLS, record_llm, track_node
+from agents.swarm.tasks import COMMON_RULES, CRITIC, PLANNER, REVIEW, SYNTH, WORKER
 from agents.swarm.tools.base import IMAGE_MARKER, memory_snippet, skills_snippet
 from agents.swarm.tools.registry import REGISTRY, starting_tools
 
@@ -46,19 +49,29 @@ Role = Literal["researcher", "coder", "analyst"]
 
 
 # ------------------------------------------------------------------- state
+# For the worker node
 class Subtask(BaseModel):
     id: int
     role: Role
     instruction: str
 
 
+# for the planner node
 class Plan(BaseModel):
     subtasks: list[Subtask] = Field(min_length=1)
 
 
+# for the critic node
 class Verdict(BaseModel):
     approved: bool
     feedback: str = ""
+
+
+# for the review node
+class Review(BaseModel):
+    done: bool
+    gaps: str = ""
+    subtasks: list[Subtask] = Field(default_factory=list)
 
 
 class SwarmInput(TypedDict):
@@ -70,6 +83,8 @@ class SwarmState(SwarmInput):
     subtasks: list[dict[str, Any]]
     results: Annotated[list[dict[str, Any]], operator.add]  # workers append concurrently
     draft: str
+    round: NotRequired[int]  # worker round in progress (1 = the planner's round)
+    followups: NotRequired[list[dict[str, Any]]]  # subtasks the review asked for
     feedback: NotRequired[str]
     revisions: NotRequired[int]
     final: NotRequired[str]
@@ -78,6 +93,7 @@ class SwarmState(SwarmInput):
 class WorkerState(TypedDict):
     task: str
     subtask: dict[str, Any]
+    context: NotRequired[str]  # follow-up rounds: what the team found so far
 
 
 # ------------------------------------------------------------------ helpers
@@ -162,20 +178,34 @@ def _run_tool_loop(
     return str(messages[-1].content) + "\n\n(stopped: tool step limit reached)"
 
 
-def run_worker(role: str, instruction: str, task: str, run_id: str, depth: int = 0) -> str:
+def _results_text(results: list[dict[str, Any]]) -> str:
+    """Used for giving context for the review node, and back to the worker nodes if
+    follow up is needed."""
+    return "\n\n".join(
+        f"### Subtask {r['id']} ({r['role']}): {r['instruction']}\n{r['output']}"
+        for r in sorted(results, key=lambda r: r["id"])
+    )
+
+
+def run_worker(
+    role: str, instruction: str, task: str, run_id: str, depth: int = 0, context: str = ""
+) -> str:
     """One worker's whole job: used by the worker node and by the delegate tool."""
     llm = make_llm(temperature=0.6, max_tokens=2048)
     ws = {"active": starting_tools(role, depth), "depth": depth, "task": task, "role": role}
     cfg: RunnableConfig = {"configurable": {"run_id": run_id, "worker": ws}}
     msgs: list[BaseMessage] = [
         SystemMessage(worker_prompt(role)),
-        HumanMessage(f"Overall task: {task}\n\nYour subtask: {instruction}"),
+        HumanMessage(
+            f"Overall task: {task}\n\nYour subtask: {instruction}"
+            + (f"\n\nWhat the team found so far:\n{context}" if context else "")
+        ),
     ]
     return _run_tool_loop(llm, msgs, f"worker:{role}", cfg)
 
 
 # -------------------------------------------------------------------- nodes
-def planner(state: SwarmState) -> dict[str, Any]:
+def planner(state: SwarmState, config: RunnableConfig) -> dict[str, Any]:
     with track_node("planner"):
         llm = make_llm(temperature=0.3, max_tokens=1024, json_mode=True)
         reply = llm.invoke([SystemMessage(PLANNER), HumanMessage(state["task"])])
@@ -185,14 +215,21 @@ def planner(state: SwarmState) -> dict[str, Any]:
             subtasks = [s.model_dump() for s in plan.subtasks[:MAX_WORKERS]]
         except (ValidationError, json.JSONDecodeError, ValueError):
             subtasks = [{"id": 1, "role": "researcher", "instruction": state["task"]}]
-        return {"subtasks": subtasks, "revisions": 0, "results": []}
+        ctx_from(config).log("plan", subtasks=subtasks)
+        return {"subtasks": subtasks, "revisions": 0, "results": [], "round": 1}
 
 
 def worker(state: WorkerState, config: RunnableConfig) -> dict[str, Any]:
     sub = state["subtask"]
     role = sub["role"]
     with track_node(f"worker:{role}", worker=True):
-        out = run_worker(role, sub["instruction"], state["task"], ctx_from(config).run_id)
+        out = run_worker(
+            role,
+            sub["instruction"],
+            state["task"],
+            ctx_from(config).run_id,
+            context=state.get("context", ""),
+        )
         return {
             "results": [
                 {"id": sub["id"], "role": role, "instruction": sub["instruction"], "output": out}
@@ -200,8 +237,44 @@ def worker(state: WorkerState, config: RunnableConfig) -> dict[str, Any]:
         }
 
 
+def review(state: SwarmState, config: RunnableConfig) -> dict[str, Any]:
+    """After each round: are the results enough, or should another round fill the gaps?
+    This is the lead-agent loop from Claude's Research feature, capped at MAX_ROUNDS."""
+    with track_node("review"):
+        rnd = state.get("round", 1)
+        if rnd >= MAX_ROUNDS:
+            ROUNDS.observe(rnd)
+            return {"followups": []}
+        llm = make_llm(temperature=0.2, max_tokens=1024, json_mode=True)
+        reply = llm.invoke(
+            [
+                SystemMessage(REVIEW),
+                HumanMessage(
+                    f"Task:\n{state['task']}\n\nRound {rnd} of at most {MAX_ROUNDS}. "
+                    f"Results so far:\n{_results_text(state['results'])[:24000]}"
+                ),
+            ]
+        )
+        record_llm("review", reply)
+        try:
+            verdict = Review.model_validate(_parse_json(str(reply.content)))
+        except (ValidationError, json.JSONDecodeError, ValueError):
+            verdict = Review(done=True)  # unreadable review: don't loop on it
+        if verdict.done or not verdict.subtasks:
+            ROUNDS.observe(rnd)
+            return {"followups": []}
+        start = max((r["id"] for r in state["results"]), default=0) + 1
+        follow = [
+            {**s.model_dump(), "id": start + i}
+            for i, s in enumerate(verdict.subtasks[:MAX_WORKERS])
+        ]
+        ctx_from(config).log("round", round=rnd + 1, gaps=verdict.gaps, subtasks=follow)
+        return {"followups": follow, "subtasks": state["subtasks"] + follow, "round": rnd + 1}
+
+
 def synthesizer(state: SwarmState, config: RunnableConfig) -> dict[str, Any]:
     with track_node("synthesizer"):
+        ctx_from(config).log("phase", text="Writing the answer")
         llm = make_llm(temperature=0.4, max_tokens=4096)
         parts = "\n\n".join(
             f"### Subtask {r['id']} ({r['role']}): {r['instruction']}\n{r['output']}"
@@ -222,8 +295,9 @@ def synthesizer(state: SwarmState, config: RunnableConfig) -> dict[str, Any]:
         return {"draft": str(reply.content)}
 
 
-def critic(state: SwarmState) -> dict[str, Any]:
+def critic(state: SwarmState, config: RunnableConfig) -> dict[str, Any]:
     with track_node("critic"):
+        ctx_from(config).log("phase", text="Checking the draft")
         llm = make_llm(temperature=0.1, max_tokens=512, json_mode=True)
         reply = llm.invoke(
             [
@@ -243,12 +317,20 @@ def critic(state: SwarmState) -> dict[str, Any]:
         return {"feedback": v.feedback, "revisions": revisions + 1}
 
 
-def after_critic(state: SwarmState) -> str:
-    return END if state.get("final") else "synthesizer"
-
-
 def fan_out(state: SwarmState) -> list[Send]:
     return [Send("worker", {"task": state["task"], "subtask": s}) for s in state["subtasks"]]
+
+
+def after_review(state: SwarmState) -> list[Send] | str:
+    follow = state.get("followups") or []
+    if not follow:
+        return "synthesizer"
+    found = _results_text(state["results"])[:6000]
+    return [Send("worker", {"task": state["task"], "subtask": s, "context": found}) for s in follow]
+
+
+def after_critic(state: SwarmState) -> str:
+    return END if state.get("final") else "synthesizer"
 
 
 # -------------------------------------------------------------------- graph
@@ -258,13 +340,15 @@ def build_graph() -> CompiledStateGraph[SwarmState, None, SwarmInput, SwarmState
     # Add nodes for each role
     g.add_node("planner", planner)
     g.add_node("worker", worker)
+    g.add_node("review", review)
     g.add_node("synthesizer", synthesizer)
     g.add_node("critic", critic)
 
     # Add edges of the flow through each node
     g.add_edge(START, "planner")
     g.add_conditional_edges("planner", fan_out, ["worker"])
-    g.add_edge("worker", "synthesizer")
+    g.add_edge("worker", "review")
+    g.add_conditional_edges("review", after_review, ["worker", "synthesizer"])
     g.add_edge("synthesizer", "critic")
     g.add_conditional_edges("critic", after_critic, ["synthesizer", END])
     return g.compile()

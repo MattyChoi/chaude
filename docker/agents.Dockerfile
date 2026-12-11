@@ -24,7 +24,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 WORKDIR /app
 COPY agents/swarm agents/swarm
 COPY agents/skills agents/skills
-COPY agents/server.py agents/run_task.py agents/
+COPY agents/server.py agents/chat.py agents/router.py agents/run_task.py agents/
 
 EXPOSE 8200
 CMD ["uvicorn", "agents.server:app", "--host", "0.0.0.0", "--port", "8200", "--no-access-log"]

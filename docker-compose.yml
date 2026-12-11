@@ -123,6 +123,8 @@ services:
       AGENT_APPROVE_TOOLS: ${AGENT_APPROVE_TOOLS:-schedule_task,browser_type}
       AGENT_MAX_TOOL_STEPS: ${AGENT_MAX_TOOL_STEPS:-15}
       AGENT_CONTEXT_BUDGET: ${AGENT_CONTEXT_BUDGET:-24000}
+      AGENT_MAX_ROUNDS: ${AGENT_MAX_ROUNDS:-2}
+      CHAT_ROUTE_NOTES: ${CHAT_ROUTE_NOTES:-true}
       TZ: ${TZ:-UTC}
     volumes:
       - ./workspace:/workspace
@@ -247,8 +249,8 @@ services:
     restart: unless-stopped
     environment:
       # Talk to the shim's OpenAI-compatible API, inside the compose network
-      OPENAI_API_BASE_URLS: http://ollama-shim:11434/v1;http://rag-api:8300/v1
-      OPENAI_API_KEYS: sk-local;sk-local       # any values; nothing checks them
+      OPENAI_API_BASE_URLS: http://ollama-shim:11434/v1;http://rag-api:8300/v1;http://agents:8200/v1
+      OPENAI_API_KEYS: sk-local;sk-local;sk-local       # any values; nothing checks them
       ENABLE_FORWARD_USER_INFO_HEADERS: "true" # sends X-OpenWebUI-User-Email -> RAG permission filtering
       ENABLE_OLLAMA_API: "false"                  # otherwise the model can show up twice
       WEBUI_SECRET_KEY: ${WEBUI_SECRET_KEY}

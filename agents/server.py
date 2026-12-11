@@ -26,6 +26,7 @@ from fastapi.responses import Response, StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel
 
+from agents import chat
 from agents.swarm.context import RunContext, get_run, new_run, run_config
 from agents.swarm.graph import build_graph
 from agents.swarm.metrics import RUN_DUR, RUNS
@@ -80,6 +81,11 @@ def _fire_scheduled(task: str) -> None:
     # Scheduled runs are unattended: nobody can answer questions or approve tools.
     ctx = start_background(task, interactive=False)
     log.info("scheduled run %s started: %s", ctx.run_id, task[:120])
+
+
+# OpenAI-compatible /v1 for chat UIs: <alias>-auto routes each message, <alias>-swarm always
+# uses the team (agents/chat.py).
+chat.install(app, lambda task: start_background(task, interactive=True))
 
 
 @app.on_event("startup")
