@@ -126,6 +126,32 @@ def main() -> None:
     assert kinds.count("asked") == 3 and "answered" in kinds and "skipped" in kinds, kinds
     print("ok  questions: answered or skipped from another RunContext, once; timeouts return None")
 
+    # An answer that arrives as the worker's wait times out still reaches the worker: if
+    # answer() says it was delivered, ask() returns it. The proxy delivers it right after
+    # BLPOP gives up, before the worker withdraws the question.
+    real_r, late = context.r, context.new_run("late answer", interactive=True)
+    delivered: list[bool] = []
+
+    class AnswersAsItTimesOut:
+        def __getattr__(self, name):
+            return getattr(real_r(), name)
+
+        def blpop(self, keys, timeout=0):
+            got = real_r().blpop(keys, timeout=timeout)
+            if got is None:  # timed out: the answer arrives now
+                qid = keys[0].rsplit(":", 1)[1]
+                delivered.append(context.get_run(late.run_id).answer(qid, "just in time"))
+            return got
+
+    context.r, context.ASK_TIMEOUT = AnswersAsItTimesOut, 0.2
+    try:
+        reply = late.ask("Still there?")
+    finally:
+        context.r, context.ASK_TIMEOUT = real_r, 600
+    assert delivered == [True] and reply == "just in time", (delivered, reply)
+    assert not late.pending
+    print("ok  late answer: an answer accepted as the wait times out reaches the worker")
+
     # --------------------------------------------------------- atomic counter
     c = context.new_run("t")
     threads = [threading.Thread(target=c.add_delegation) for _ in range(20)]
@@ -233,6 +259,27 @@ def main() -> None:
     assert late.result and late.result["final"] == "final", late.result
     print("ok  resume: a crashed run continues from its checkpoint; finished workers aren't redone")
 
+    # A run that finishes between the watcher's status check and its claim isn't resumed.
+    # finish() deletes the alive key, so a plain SET NX would succeed; claim() must also see
+    # that the run is no longer running. get_run is what the watcher calls in that gap.
+    racer = context.new_run("finishes just in time")
+    real_get_run = server.get_run
+
+    def get_run_while_it_finishes(run_id: str):
+        if run_id == racer.run_id:
+            assert racer.finish("done", {"final": "the real answer"})
+        return real_get_run(run_id)
+
+    server.get_run = get_run_while_it_finishes
+    try:
+        assert racer.run_id not in server.resume_lost_runs()
+    finally:
+        server.get_run = real_get_run
+    assert racer.status == "done" and racer.result == {"final": "the real answer"}
+    assert not r().exists(key(racer.run_id, "alive"))  # not claimed either
+    assert not any(e.get("text") == "Resuming after a restart" for e in racer.events)
+    print("ok  finished in between: a run that finishes as the watcher looks isn't resumed")
+
     # --------------------------------------------------------------- GPU slot
     spans: list[tuple[float, float]] = []
 
@@ -314,6 +361,34 @@ def main() -> None:
     assert len(steps) == 50, len(steps)  # ran once, start to end
     assert mine.run_id not in server._executing  # forgotten once it ended
     print("ok  same process: the watcher skips a run this process is executing")
+
+    # --------------------------------------------------------- not resumable
+    # POST /run returns its result over that request only, and the caller never learns the run
+    # id. If the process dies, nobody can collect the result, so the run isn't resumed: the
+    # watcher closes it as an error instead (which also deletes its checkpoints).
+    from fastapi.testclient import TestClient
+
+    class Quick:
+        def stream(self, inp, config=None, stream_mode=None):
+            yield {"final": "quick", "subtasks": [], "results": []}
+
+    server.graph = Quick()
+    before = set(r().scan_iter(match="run:*", _type="HASH"))
+    sync_reply = TestClient(server.app).post("/run", json={"task": "sync call"}).json()
+    assert sync_reply["final"] == "quick", sync_reply
+    (sync_key,) = set(r().scan_iter(match="run:*", _type="HASH")) - before
+    assert r().hget(sync_key, "resumable") == "0"
+    assert not context.get_run(sync_key.split(":")[1]).resumable
+    assert context.new_run("background").resumable  # /runs, chat and scheduled runs
+
+    orphan = context.new_run("sync call that lost its process", resumable=False)
+    orphan.log("plan", subtasks=[])
+    r().delete(key(orphan.run_id, "alive"))  # its process died
+    assert orphan.run_id not in server.resume_lost_runs()
+    assert orphan.status == "error" and "restarted" in orphan.result["error"], orphan.result
+    assert not any(e.get("text") == "Resuming after a restart" for e in orphan.events)
+    assert orphan.run_id not in server.resume_lost_runs()  # closed once, then left alone
+    print("ok  not resumable: a lost POST /run run is closed as an error, not resumed")
 
     # ---------------------------------------------------------- schedules file
     # Two processes add schedules at the same moment; without the Redis lock each would save

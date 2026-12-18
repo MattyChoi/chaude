@@ -13,6 +13,10 @@ check (router.answers_question) judges to be a new request. Once a question has
 timed out (AGENT_ASK_TIMEOUT) the next message is routed as usual, after the earlier run's
 result if it finished in the meantime.
 
+If the agents service restarted while a question was open, the resumed run asks it again
+under a new id. The next message answers that question; if the run hasn't asked again yet,
+the reply follows the run until it does, and the message isn't routed as a new request.
+
 Which run a chat follows is kept in Redis (chat:<key>), with the run's state, so any agents
 process can serve the chat and the link survives a restart.
 """
@@ -56,6 +60,10 @@ KEEPALIVE_SECONDS = 15.0  # longest wait on the event stream before a keep-alive
 CONTEXT_TURNS = 4  # earlier messages passed to the swarm as background
 FINAL_MARK = "\n\n---\n\n"  # separates live progress from the final answer in a reply
 LOST = "The agents service restarted and couldn't resume this run. Please send the task again."
+RESTARTED = (
+    "The agents service restarted while the team was waiting for your reply. It's picking up "
+    "where it left off; if it asks its question again, please answer it again."
+)
 CHAT_ROUTES = Counter("agent_chat_routes_total", "Chat messages by route", ["route", "source"])
 NOTE = {
     "quick": "quick answer",
@@ -205,12 +213,22 @@ async def resume_reply(key: str, run: ChatRun, answer: str) -> AsyncIterator[str
         yield piece
 
 
-def open_question(run: ChatRun) -> Question | None:
-    """The question this chat was shown, while the run is still waiting on it."""
+def open_question(run: ChatRun) -> tuple[Question | None, bool]:
+    """The question this chat is waiting on, and whether a restart replaced the one it showed.
+
+    A restart drops open questions and the resumed worker asks again under a new id
+    (RunContext.drop_questions), so the run's current question stands in for the dropped one.
+    (None, True): dropped, and the run hasn't asked again yet. (None, False): no question, or
+    it timed out, which catch_up reports."""
     ctx = get_run(run.run_id)
     if ctx is None or run.question_id is None:
-        return None
-    return ctx.pending.get(run.question_id)
+        return None, False
+    pending = ctx.pending
+    if q := pending.get(run.question_id):
+        return q, False
+    if not ctx.question_dropped(run.question_id):
+        return None, False
+    return next(iter(pending.values()), None), True
 
 
 def skip_question(key: str, run: ChatRun, question_id: str) -> None:
@@ -282,7 +300,15 @@ async def answer(request: Request, body: dict[str, Any]) -> AsyncIterator[str | 
     text = last_user_msg(messages)
     run = await asyncio.to_thread(load_chat, key)
     if run and not is_openwebui_task(text):  # Open WebUI's title calls never touch the run
-        if q := await asyncio.to_thread(open_question, run):
+        q, restarted = await asyncio.to_thread(open_question, run)
+        if restarted and q is None:  # the resumed run hasn't asked again: wait for it
+            run.question_id = None
+            yield f"_{RESTARTED}_\n\n"
+            async for piece in follow_run(key, run):
+                yield piece
+            return
+        if q:
+            run.question_id = q.id  # after a restart: the question asked again
             is_answer, source = await asyncio.to_thread(answers_question, q.text, q.kind, text)
             if is_answer:
                 CHAT_ROUTES.labels("task", "pending").inc()

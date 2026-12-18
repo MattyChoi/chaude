@@ -302,6 +302,54 @@ def main() -> None:
     assert chat.load_chat("chat-44") is None
     print("ok  override skips the question; Open WebUI task calls never answer it")
 
+    # ------------------------------------- endpoints: a restart while a question is open
+    # The process died with the question open; another one claimed and resumed the run, which
+    # dropped the question (resume_lost_runs), and the resumed worker asks it again under a new
+    # id. The chat's reply goes to the new question, not through the router as a new message.
+    def restart(ctx: context.RunContext) -> context.RunContext:
+        """What resume_lost_runs does once the old process's heartbeat is gone."""
+        context.r().delete(context.key(ctx.run_id, "alive"))  # main() shadows r
+        resumed = context.get_run(ctx.run_id)
+        assert resumed is not None and resumed.claim()
+        resumed.drop_questions()
+        return resumed
+
+    def ask_again(ctx: context.RunContext) -> threading.Thread:
+        def work() -> None:  # the resumed worker, from its checkpoint
+            reply = ctx.ask("Which Python version?")
+            ctx.finish("done", {"final": f"Built for Python {reply}"})
+
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        return t
+
+    hdr, history, ctx = ask_in("chat-45")
+    runs_before = len(started)  # ask_in started one; a reply must not start another
+    resumed = restart(ctx)
+    ask_again(resumed)
+    for _ in range(100):  # until it has asked again
+        if resumed.pending:
+            break
+        time.sleep(0.02)
+    text = say(hdr, history, "3.12")
+    assert "timed out" not in text and text.endswith("Built for Python 3.12"), text
+    assert len(started) == runs_before and chat.load_chat("chat-45") is None
+    print("ok  restart, question asked again: the reply answers the new question")
+
+    # The reply comes before the resumed worker has asked again: the chat says so, follows the
+    # run until the question is back, and the next reply answers it.
+    hdr, history, ctx = ask_in("chat-46")
+    runs_before = len(started)
+    resumed = restart(ctx)
+    threading.Timer(0.3, ask_again, args=(resumed,)).start()
+    text = say(hdr, history, "3.12")
+    assert "timed out" not in text and "restarted" in text, text
+    assert "Which Python version?" in text and "Reply in this chat" in text, text
+    assert len(started) == runs_before  # the reply didn't start a new run
+    text = say(hdr, history, "3.12")
+    assert text.endswith("Built for Python 3.12"), text
+    print("ok  restart, not asked yet: the chat waits for the question and shows it")
+
     # ------------------------------- is the reply an answer? rules, classifier, fallback
     q = "Which Python version should the CLI target?"
     long_reply = "Please target Python 3.12 since that is what our servers run"

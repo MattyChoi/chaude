@@ -12,7 +12,8 @@ Runs started with /run can't ask questions (nobody is waiting to answer): ask_us
 model to assume, and tools that need approval are refused. Use /runs (or run_task.py).
 
 Run state lives in Redis (agents/swarm/runstore.py) and the graph is checkpointed there after
-every node, so a restart resumes runs that were in flight (guide Step 14).
+every node, so a restart resumes runs that were in flight (guide Step 14). Runs from /run
+aren't resumed: their result only goes back over that request, which a restart has cut.
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ from agents import chat
 from agents.swarm.context import RunContext, get_run, heartbeat, new_run, run_config
 from agents.swarm.graph import SwarmInput, build_graph
 from agents.swarm.metrics import RUN_DUR, RUNS
-from agents.swarm.runstore import HEARTBEAT, REDIS_URL, key, me, r
+from agents.swarm.runstore import HEARTBEAT, REDIS_URL, me, r
 from agents.swarm.tools import scheduler
 
 app = FastAPI(title="qwen-swarm")
@@ -52,6 +53,10 @@ checkpointer = RedisSaver(redis_url=REDIS_URL, ttl=CHECKPOINT_TTL)
 checkpointer.setup()  # creates the search indexes; safe on every start
 graph = build_graph(checkpointer)
 
+ORPHANED = (
+    "The agents service restarted before this run finished. Runs started with POST /run "
+    "aren't resumed: their result goes back over that request only. Send the task again."
+)
 GPU_LOCK_TTL = 60  # seconds; renewed by the heartbeat, so it only lapses if this process dies
 
 # Ids of the runs this process is executing.
@@ -178,8 +183,9 @@ chat.install(app, lambda task: start_background(task, interactive=True))
 
 # ------------------------------------------------------------- startup jobs
 def resume_lost_runs() -> list[str]:
-    """Resume every run that says running but has no heartbeat. A run is claimed with a
-    SET NX on its alive key first, so two processes never resume the same run."""
+    """Resume every run that says running but has no heartbeat. Each is claimed first
+    (RunContext.claim), so two processes never resume the same run. Runs that aren't
+    resumable (POST /run) are closed as an error instead: nobody can collect their result."""
     resumed = []
     for run_key in r().scan_iter(match="run:*", _type="HASH"):
         if run_key.count(":") != 1:  # run:<id>:pending is a hash too
@@ -191,10 +197,12 @@ def resume_lost_runs() -> list[str]:
             continue  # executing here: its own next beat takes the key back
         ctx = get_run(run_id)
         if ctx is None or not ctx.claim():
-            continue  # gone, still alive, or another process claimed it first
-        # A question the dead worker was waiting on can't be answered any more; the worker
-        # node runs again on resume and asks afresh.
-        r().delete(key(run_id, "pending"))
+            continue  # gone, finished, still alive, or another process claimed it first
+        if not ctx.resumable:
+            log.info("closing run %s: started by POST /run, whose caller is gone", run_id)
+            _finish(ctx, "error", {"error": ORPHANED})
+            continue
+        ctx.drop_questions()  # the resumed worker asks them again
         ctx.log("phase", text="Resuming after a restart")
         log.info("resuming run %s", run_id)
         _start_exec_thread(ctx, resume=True)
@@ -245,7 +253,7 @@ def _startup() -> None:
 # ------------------------------------------------------------------ routes
 @app.post("/run", response_model=None)
 async def run(req: RunRequest, stream: bool = False) -> dict[str, object] | Response:
-    ctx = new_run(req.task)
+    ctx = new_run(req.task, resumable=False)  # the result only goes back over this request
     if not stream:
         out = await asyncio.to_thread(_execute, ctx)
         if "error" in out:

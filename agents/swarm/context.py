@@ -83,6 +83,12 @@ class RunContext:
         return value
 
     @property
+    def resumable(self) -> bool:
+        """Whether a restart may resume this run: false for POST /run, whose result only
+        goes back over that request. Records from before the field existed: resumable."""
+        return self._field("resumable") != "0"
+
+    @property
     def task(self) -> str:
         return self._field("task") or ""
 
@@ -149,7 +155,7 @@ class RunContext:
                     "finished": time.time(),
                 },
             )
-            for part in ("", "events", "pending"):
+            for part in ("", "events", "pending", "dropped"):
                 p.expire(key(self.run_id, part), KEEP_FINISHED)
             p.delete(alive)
             wrote = True
@@ -210,31 +216,65 @@ class RunContext:
         p.execute()
         # Logged after the HSET: a reader woken by this event always finds the question.
         self.log("asked", question_id=qid, question_type=kind, text=text)
-        got: Any = r().blpop([key(self.run_id, f"answer:{qid}")], timeout=ASK_TIMEOUT)
-        r().hdel(pending, qid)
-        if not got or got[1] == SKIPPED:
-            return None
-        answer: str = got[1]
-        return answer
+        answer_key = key(self.run_id, f"answer:{qid}")
+        got: Any = r().blpop([answer_key], timeout=ASK_TIMEOUT)
+        if got:
+            reply: str | None = got[1]
+        elif r().hdel(pending, qid):  # timed out, still unanswered: withdraw the question
+            reply = None
+        else:
+            # an answer came in as the wait ran out.
+            reply = r().lpop(answer_key)  # type: ignore[assignment]
+        return None if reply in (None, SKIPPED) else reply
 
     def _deliver(self, question_id: str, text: str) -> bool:
         """Push the reply for the waiting worker. The question leaves `pending` here, not
         when the worker wakes, so a reader never sees an answered question as still open.
-        HDEL returns 1 for exactly one caller, so two answers can't both be delivered."""
-        if not r().hdel(key(self.run_id, "pending"), question_id):
-            return False
+
+        False if the question is no longer open, so two answers can't both be delivered."""
+        pending = key(self.run_id, "pending")
         answer_key = key(self.run_id, f"answer:{question_id}")
-        p = r().pipeline()
-        p.rpush(answer_key, text)
-        p.expire(answer_key, max(int(ASK_TIMEOUT), 1))
-        p.execute()
-        return True
+        delivered = False
+
+        def push(p: Pipeline) -> None:  # runs under WATCH pending: retried if it changes
+            nonlocal delivered
+            delivered = False
+            if not p.hexists(pending, question_id):
+                return
+            p.multi()
+            p.hdel(pending, question_id)
+            p.rpush(answer_key, text)
+            p.expire(answer_key, max(int(ASK_TIMEOUT), 1))
+            delivered = True
+
+        r().transaction(push, pending)
+        return delivered
 
     def answer(self, question_id: str, text: str) -> bool:
         if not self._deliver(question_id, text):
             return False
         self.log("answered", question_id=question_id)
         return True
+
+    def drop_questions(self) -> None:
+        """Called on resume: the dead worker's questions can't be answered any more (nothing
+        waits for the answer), and the resumed worker asks again under new ids. Their ids go to
+        run:<id>:dropped, so a chat that showed one can tell a restart from a timeout."""
+        pending, dropped = key(self.run_id, "pending"), key(self.run_id, "dropped")
+
+        def move(p: Pipeline) -> None:  # runs under WATCH pending: retried if it changes
+            qids = p.hkeys(pending)
+            p.multi()
+            if qids:
+                p.sadd(dropped, *qids)
+                p.expire(dropped, RUN_TTL)
+            p.delete(pending)
+
+        r().transaction(move, pending)
+
+    def question_dropped(self, question_id: str) -> bool:
+        """Whether a restart dropped this question (see drop_questions)."""
+        return bool(r().sismember(key(self.run_id, "dropped"), question_id))
 
     def skip(self, question_id: str) -> bool:
         """Wake the waiting worker with no answer, as if the question had timed out."""
@@ -267,9 +307,24 @@ class RunContext:
         return bool(r().set(alive, self.owner, nx=True, px=ms))
 
     def claim(self) -> bool:
-        """Take over a lost run: true for exactly one caller while nobody heartbeats it."""
-        alive = key(self.run_id, "alive")
-        return bool(r().set(alive, self.owner, nx=True, px=_ms(HEARTBEAT)))
+        """Take over a lost run: true for exactly one caller, and only while the run still
+        says running and nobody heartbeats it. Status and key are checked and the key is set
+        in one transaction: finish() writes the status and deletes the key together, so a
+        run that finishes at the same moment is never claimed."""
+        run, alive = key(self.run_id), key(self.run_id, "alive")
+        claimed = False
+
+        def take(p: Pipeline) -> None:  # runs under WATCH run, alive: retried if either changes
+            nonlocal claimed
+            claimed = False
+            if p.hget(run, "status") != "running" or p.exists(alive):
+                return
+            p.multi()
+            p.set(alive, self.owner, px=_ms(HEARTBEAT))
+            claimed = True
+
+        r().transaction(take, run, alive)
+        return claimed
 
     def check_owned(self) -> None:
         """Raise RunTakenOverError if the heartbeat found another execution holding the run.
@@ -314,7 +369,7 @@ def heartbeat(ctx: RunContext, also: Callable[[], None] | None = None) -> Iterat
         stop.set()
 
 
-def new_run(task: str = "", interactive: bool = False) -> RunContext:
+def new_run(task: str = "", interactive: bool = False, resumable: bool = True) -> RunContext:
     ctx = RunContext(run_id=uuid.uuid4().hex[:12], interactive=interactive)
     p = r().pipeline()
     p.hset(
@@ -323,6 +378,7 @@ def new_run(task: str = "", interactive: bool = False) -> RunContext:
             "task": task,
             "status": "running",
             "interactive": int(interactive),
+            "resumable": int(resumable),
             "started": time.time(),
         },
     )
