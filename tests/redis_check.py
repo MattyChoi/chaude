@@ -1,10 +1,10 @@
 """Checks for run state in Redis (guide Step 14): shared state, questions across processes,
 atomic counters, lost runs, checkpoint resume, the GPU slot and the scheduler leader.
 
-Needs a Redis 8 at REDIS_URL. tests/test_redis.py runs this file in its own process with a
-throwaway container from tests/conftest.py; to run it by hand:
+Needs Redis 8.12 (docker-compose.yml's version) at REDIS_URL. tests/test_redis.py runs this
+file in its own process with a throwaway container from tests/conftest.py; to run it by hand:
 
-    docker run -d --rm --name redis-test -p 127.0.0.1:6390:6379 redis:8
+    docker run -d --rm --name redis-test -p 127.0.0.1:6390:6379 redis:8.12
     REDIS_URL=redis://127.0.0.1:6390/0 REDIS_FLUSH_OK=1 uv run python tests/redis_check.py
 """
 
@@ -40,7 +40,7 @@ sys.path.insert(0, str(ROOT))
 from langchain_core.messages import AIMessage  # noqa: E402
 
 from agents.swarm import context  # noqa: E402
-from agents.swarm.runstore import key, r  # noqa: E402
+from agents.swarm.runstore import HEARTBEAT, key, r  # noqa: E402
 from agents.swarm.tasks import CRITIC, PLANNER, REVIEW, SYNTH  # noqa: E402
 
 if os.environ.get("REDIS_FLUSH_OK") == "1":
@@ -144,6 +144,22 @@ def main() -> None:
     assert d.claim() and not d.claim()  # exactly one taker
     d.finish("done", {"final": "ok"})
     assert d.status == "done" and d.result == {"final": "ok"} and d.finished
+
+    # Ownership: each execution beats with its own token. Once another one has claimed the run
+    # (here: after this one's key expired in a Redis outage), the old one can neither beat
+    # nor finish it, so it can't overwrite the new owner's result or delete its alive key.
+    old = context.new_run("t")
+    assert old.beat()  # its own key: renewed
+    r().delete(key(old.run_id, "alive"))  # expired while Redis was unreachable
+    assert old.beat()  # nobody took it meanwhile: re-taken
+    r().delete(key(old.run_id, "alive"))
+    new = context.get_run(old.run_id)
+    assert new is not None and new.claim()
+    assert not old.beat()  # taken over
+    assert r().get(key(old.run_id, "alive")) == new.owner  # and left alone
+    assert not old.finish("done", {"final": "stale"})
+    assert old.status == "running" and old.result is None
+    assert new.finish("done", {"final": "fresh"}) and new.result == {"final": "fresh"}
     assert r().ttl(key(d.run_id)) <= context.KEEP_FINISHED
     assert d.events[-1] == {**d.events[-1], "kind": "finished", "status": "done"}
     print("ok  liveness: no heartbeat reads as lost; claim() lets one process take it")
@@ -227,6 +243,9 @@ def main() -> None:
             spans.append((t0, time.monotonic()))
             return {"final": "slow", "subtasks": [], "results": []}
 
+        def stream(self, inp, config=None, stream_mode=None):
+            yield self.invoke(inp, config)
+
     server.graph = SlowGraph()
     first, second = context.new_run("one"), context.new_run("two")
     t1 = threading.Thread(target=server._execute, args=(first,))
@@ -242,6 +261,59 @@ def main() -> None:
     assert first.status == second.status == "done"
     assert not r().exists("gpu:slot")  # released
     print("ok  GPU slot: a second team run waits for the first, and the lock is released")
+
+    # ----------------------------------------------------------- taken over
+    # A run's key is claimed by another process while it is still running (a Redis outage
+    # longer than HEARTBEAT): the heartbeat notices, the run stops at its next step and leaves
+    # the run record to the new owner.
+    steps: list[int] = []
+
+    class StepGraph:
+        def stream(self, inp, config=None, stream_mode=None):
+            for i in range(50):
+                steps.append(i)
+                time.sleep(0.05)
+                yield {"final": f"step {i}", "subtasks": [], "results": []}
+
+    server.graph = StepGraph()
+    context.HEARTBEAT = 0.3  # beat every 0.1 s
+    try:
+        victim = context.new_run("long")
+        out: dict[str, Any] = {}
+        th = threading.Thread(target=lambda: out.update(server._execute(victim)))
+        th.start()
+        wait_for(lambda: len(steps) >= 3, "the run to start")
+        r().set(key(victim.run_id, "alive"), "other-process:token")  # claimed elsewhere
+        th.join(5)
+    finally:
+        context.HEARTBEAT = HEARTBEAT
+    assert "taken over" in str(out.get("error")), out
+    assert len(steps) < 20, len(steps)  # stopped within a few steps, not at the end
+    assert victim.status == "running" and victim.result is None  # left to the new owner
+    assert r().get(key(victim.run_id, "alive")) == "other-process:token"
+    assert not r().exists("gpu:slot")  # released on the way out
+    print("ok  taken over: a run whose key another process claimed stops and keeps its hands off")
+
+    # The same process doesn't take a run from itself: after its key expired (a Redis outage
+    # during a long step), this process's watcher skips the run it is executing, and the
+    # execution's next beat takes the key back. One execution throughout.
+    steps.clear()
+    context.HEARTBEAT = 0.3
+    try:
+        mine = context.new_run("long, mine")
+        th = threading.Thread(target=server._execute, args=(mine,))
+        th.start()
+        wait_for(lambda: len(steps) >= 3, "the run to start")
+        r().delete(key(mine.run_id, "alive"))  # expired
+        assert mine.run_id not in server.resume_lost_runs()
+        wait_for(lambda: r().exists(key(mine.run_id, "alive")), "the next beat")
+        th.join(10)
+    finally:
+        context.HEARTBEAT = HEARTBEAT
+    assert mine.status == "done" and mine.result and mine.result["final"] == "step 49"
+    assert len(steps) == 50, len(steps)  # ran once, start to end
+    assert mine.run_id not in server._executing  # forgotten once it ended
+    print("ok  same process: the watcher skips a run this process is executing")
 
     # ---------------------------------------------------------- schedules file
     # Two processes add schedules at the same moment; without the Redis lock each would save

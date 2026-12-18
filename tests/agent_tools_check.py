@@ -500,9 +500,8 @@ def main() -> None:
                 config: RunnableConfig | None = None,
                 stream_mode: str | None = None,
             ) -> Iterator[dict[str, Any]]:
-                assert stream_mode == "updates"
-                ans = REGISTRY["ask_user"].invoke({"question": "Which region?"}, config=config)
-                yield {"critic": {"final": ans}}
+                out = self.invoke(inp, config)  # "values" from _execute, "updates" from /run
+                yield out if stream_mode == "values" else {"critic": {"final": out["final"]}}
 
         server.graph = cast(Any, AskingGraph())
         tc = TestClient(server.app)

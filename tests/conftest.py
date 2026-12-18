@@ -1,7 +1,7 @@
-"""Session fixture: a throwaway Redis 8 for the agent tests (run state lives in Redis).
+"""Session fixture: a throwaway Redis for the agent tests (run state lives in Redis).
 
 If REDIS_URL is already set, the tests use it as is and never flush it. Otherwise a
-`redis:8` container is started on a free localhost port and removed at the end; the check
+REDIS_IMAGE container is started on a free localhost port and removed at the end; the check
 scripts may flush that one (REDIS_FLUSH_OK=1) because nothing else uses it.
 """
 
@@ -15,6 +15,8 @@ import time
 from collections.abc import Iterator
 
 import pytest
+
+REDIS_IMAGE = "redis:8.12"  # the version docker-compose.yml runs; heartbeats need SET IFEQ
 
 
 def _free_port() -> int:
@@ -32,8 +34,9 @@ def redis_for_tests() -> Iterator[None]:
     import redis
 
     name, port = f"chaude-test-redis-{os.getpid()}", _free_port()
+    publish = f"127.0.0.1:{port}:6379"
     subprocess.run(
-        ["docker", "run", "-d", "--rm", "--name", name, "-p", f"127.0.0.1:{port}:6379", "redis:8"],
+        ["docker", "run", "-d", "--rm", "--name", name, "-p", publish, REDIS_IMAGE],
         check=True,
         capture_output=True,
     )

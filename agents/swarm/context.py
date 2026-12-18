@@ -9,6 +9,11 @@ approval decisions, without globals leaking between concurrent runs.
 The state itself lives in Redis (keys in runstore.py), not in this object: a RunContext is
 just a run id with methods. Any process can load any run with get_run(), stream its events,
 and answer its questions, and runs outlive a restart of the agents service.
+
+One execution owns a run at a time: its owner token is in run:<id>:alive. If that key
+expires while the run is still going (Redis unreachable for HEARTBEAT s) and another process
+claims the run, the old execution notices on its next beat, stops at its next graph step
+(check_owned) and can't finish the run (finish refuses), so the new owner's work stands.
 """
 
 from __future__ import annotations
@@ -21,10 +26,11 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
+from redis.client import Pipeline
 
 from agents.swarm.runstore import (
     EVENTS_MAX,
@@ -49,6 +55,14 @@ APPROVE_TOOLS = {
 APPROVAL_MODE = os.environ.get("AGENT_APPROVAL_MODE", "ask")  # ask | auto | deny
 
 
+def _ms(seconds: float) -> int:
+    return max(int(seconds * 1000), 1)
+
+
+class RunTakenOverError(RuntimeError):
+    """Another execution claimed this run; this one must stop without finishing it."""
+
+
 @dataclass
 class Question:
     id: str
@@ -60,6 +74,8 @@ class Question:
 class RunContext:
     run_id: str
     interactive: bool = False  # True when a person can answer questions (POST /runs)
+    owner: str = field(default_factory=lambda: f"{me()}:{uuid.uuid4().hex[:8]}")
+    lost: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
 
     # ------------------------------------------------------------- run record
     def _field(self, name: str) -> str | None:
@@ -113,22 +129,36 @@ class RunContext:
         """Atomic: two workers delegating at once can't both slip under the limit."""
         return int(r().hincrby(key(self.run_id), "delegations", 1))
 
-    def finish(self, status: str, result: dict[str, Any]) -> None:
-        """Store the outcome, start the 'keep for an hour' clock, wake every reader."""
-        p = r().pipeline()
-        p.hset(
-            key(self.run_id),
-            mapping={
-                "status": status,
-                "result": json.dumps(result, default=str),
-                "finished": time.time(),
-            },
-        )
-        for part in ("", "events", "pending"):
-            p.expire(key(self.run_id, part), KEEP_FINISHED)
-        p.delete(key(self.run_id, "alive"))
-        p.execute()
+    def finish(self, status: str, result: dict[str, Any]) -> bool:
+        """Store the outcome, start the 'keep for an hour' clock, wake every reader. False,
+        writing nothing, if another execution owns the run now (see the module docstring)."""
+        alive = key(self.run_id, "alive")
+        wrote = False
+
+        def write(p: Pipeline) -> None:  # runs under WATCH alive: retried if it changes
+            nonlocal wrote
+            wrote = False
+            if p.get(alive) not in (None, self.owner):
+                return
+            p.multi()
+            p.hset(
+                key(self.run_id),
+                mapping={
+                    "status": status,
+                    "result": json.dumps(result, default=str),
+                    "finished": time.time(),
+                },
+            )
+            for part in ("", "events", "pending"):
+                p.expire(key(self.run_id, part), KEEP_FINISHED)
+            p.delete(alive)
+            wrote = True
+
+        r().transaction(write, alive)
+        if not wrote:
+            return False
         self.log("finished", status=status)
+        return True
 
     # ------------------------------------------------------------------ events
     def log(self, kind: str, **data: Any) -> None:
@@ -229,12 +259,23 @@ class RunContext:
         return ok, "approved by user" if ok else "declined by user"
 
     # --------------------------------------------------------------- liveness
-    def beat(self) -> None:
-        r().set(key(self.run_id, "alive"), me(), ex=HEARTBEAT)
+    def beat(self) -> bool:
+        """Renew this execution's hold on the run. False once another execution holds it."""
+        alive, ms = key(self.run_id, "alive"), _ms(HEARTBEAT)
+        if r().set(alive, self.owner, ifeq=self.owner, px=ms):
+            return True
+        return bool(r().set(alive, self.owner, nx=True, px=ms))
 
     def claim(self) -> bool:
         """Take over a lost run: true for exactly one caller while nobody heartbeats it."""
-        return bool(r().set(key(self.run_id, "alive"), me(), nx=True, ex=HEARTBEAT))
+        alive = key(self.run_id, "alive")
+        return bool(r().set(alive, self.owner, nx=True, px=_ms(HEARTBEAT)))
+
+    def check_owned(self) -> None:
+        """Raise RunTakenOverError if the heartbeat found another execution holding the run.
+        Called between graph steps: a step already running finishes first."""
+        if self.lost.is_set():
+            raise RunTakenOverError(f"run {self.run_id} was taken over by another process")
 
 
 @contextmanager
@@ -243,13 +284,19 @@ def heartbeat(ctx: RunContext, also: Callable[[], None] | None = None) -> Iterat
     lock). A run whose process dies stops beating and reads as lost after HEARTBEAT s."""
     stop = threading.Event()
 
+    def beat() -> None:
+        if not ctx.beat() and not ctx.lost.is_set():
+            ctx.lost.set()
+            log.warning("run %s was taken over by another process; stopping it", ctx.run_id)
+
     def loop() -> None:
         # One failed beat must not end the thread: the run would read as lost while it is
         # still running, and the next process to start would resume it a second time. The
-        # beat and `also` are tried separately so one failing doesn't skip the other.
+        # beat and `also` are tried separately so one failing doesn't skip the other; `also`
+        # keeps going after a takeover, as the run still holds its GPU slot until it stops.
         while not stop.wait(HEARTBEAT / 3):
             try:
-                ctx.beat()
+                beat()
             except Exception:
                 log.exception("heartbeat for run %s failed; retrying", ctx.run_id)
             if also:
@@ -258,7 +305,7 @@ def heartbeat(ctx: RunContext, also: Callable[[], None] | None = None) -> Iterat
                 except Exception:
                     log.exception("heartbeat callback for run %s failed", ctx.run_id)
 
-    ctx.beat()
+    beat()
     t = threading.Thread(target=loop, daemon=True, name=f"beat-{ctx.run_id}")
     t.start()
     try:
@@ -281,7 +328,7 @@ def new_run(task: str = "", interactive: bool = False) -> RunContext:
     )
     p.expire(key(ctx.run_id), RUN_TTL)
     # Alive from the start, so a run isn't "lost" in the moment before its thread beats.
-    p.set(key(ctx.run_id, "alive"), me(), ex=HEARTBEAT)
+    p.set(key(ctx.run_id, "alive"), ctx.owner, px=_ms(HEARTBEAT))
     p.execute()
     return ctx
 

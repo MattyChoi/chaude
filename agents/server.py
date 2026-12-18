@@ -36,7 +36,7 @@ from redis.lock import Lock
 
 from agents import chat
 from agents.swarm.context import RunContext, get_run, heartbeat, new_run, run_config
-from agents.swarm.graph import build_graph
+from agents.swarm.graph import SwarmInput, build_graph
 from agents.swarm.metrics import RUN_DUR, RUNS
 from agents.swarm.runstore import HEARTBEAT, REDIS_URL, key, me, r
 from agents.swarm.tools import scheduler
@@ -53,6 +53,9 @@ checkpointer.setup()  # creates the search indexes; safe on every start
 graph = build_graph(checkpointer)
 
 GPU_LOCK_TTL = 60  # seconds; renewed by the heartbeat, so it only lapses if this process dies
+
+# Ids of the runs this process is executing.
+_executing: set[str] = set()
 
 LEADER_KEY, LEADER_TTL = "scheduler:leader", 30
 
@@ -83,16 +86,25 @@ def _gpu_lock() -> Lock:
 
 
 @contextmanager
+def _executing_here(run_id: str) -> Iterator[None]:
+    _executing.add(run_id)
+    try:
+        yield
+    finally:
+        _executing.discard(run_id)
+
+
+@contextmanager
 def run_slot(ctx: RunContext) -> Iterator[None]:
-    """Heartbeat the run and hold the GPU slot for the block. The heartbeat starts before
-    the wait, so a run queued behind another one doesn't read as lost."""
+    """Mark the run as executing here, heartbeat it and hold the GPU slot for the block. The
+    heartbeat starts before the wait, so a run queued behind another one doesn't read as lost."""
     lock = _gpu_lock()
 
     def renew() -> None:
         if lock.owned():
             lock.reacquire()  # reset the lock's TTL to GPU_LOCK_TTL
 
-    with heartbeat(ctx, also=renew):
+    with _executing_here(ctx.run_id), heartbeat(ctx, also=renew):
         try:
             if lock.locked():
                 ctx.log("phase", text="Waiting for the GPU: another team run is going")
@@ -103,16 +115,18 @@ def run_slot(ctx: RunContext) -> Iterator[None]:
                 lock.release()
 
 
-def _finish(ctx: RunContext, status: str, result: dict[str, Any]) -> None:
-    """Store the outcome, then delete the run's checkpoints: they only matter while the run
-    can be resumed, and every node's save is kept, so they would otherwise fill Redis (which
-    rejects writes when full). Outcome first: a crash in between leaves a finished run whose
-    checkpoints expire, never a running one with nothing to resume from."""
-    ctx.finish(status, result)
+def _finish(ctx: RunContext, status: str, result: dict[str, Any]) -> str:
+    """Store the outcome, then delete the run's checkpoints. If another execution has taken the
+    run over, nothing is written or deleted (it needs the checkpoints). Returns the label for
+    the runs metric: status, or "taken_over"."""
+    if not ctx.finish(status, result):
+        log.warning("run %s belongs to another process now; leaving it to that one", ctx.run_id)
+        return "taken_over"
     try:
         checkpointer.delete_thread(ctx.run_id)
     except Exception:  # the run is finished either way; the TTL removes them later
         log.exception("couldn't delete the checkpoints of run %s", ctx.run_id)
+    return status
 
 
 def _execute(ctx: RunContext, resume: bool = False) -> dict[str, Any]:
@@ -120,15 +134,20 @@ def _execute(ctx: RunContext, resume: bool = False) -> dict[str, Any]:
     resume=True continues from the run's last checkpoint."""
     t0 = time.perf_counter()
     try:
+        out: Any = {}
         with run_slot(ctx):
-            out = graph.invoke(None if resume else {"task": ctx.task}, config=run_config(ctx))
+            # stream, not invoke: between steps this checks that the run is still ours.
+            # "values" yields the whole state after each step; the last one is invoke's result.
+            inp: SwarmInput | None = None if resume else {"task": ctx.task}
+            for state in graph.stream(inp, config=run_config(ctx), stream_mode="values"):
+                out = state
+                ctx.check_owned()
         summary = _summary(out, t0)
-        _finish(ctx, "done", summary)
-        RUNS.labels("ok").inc()
+        outcome = _finish(ctx, "done", summary)
+        RUNS.labels("ok" if outcome == "done" else outcome).inc()
         return summary
     except Exception as e:
-        _finish(ctx, "error", {"error": str(e)})
-        RUNS.labels("error").inc()
+        RUNS.labels(_finish(ctx, "error", {"error": str(e)})).inc()
         return {"error": str(e)}
     finally:
         RUN_DUR.observe(time.perf_counter() - t0)
@@ -168,6 +187,8 @@ def resume_lost_runs() -> list[str]:
         run_id = run_key.split(":", 1)[1]
         if r().hget(run_key, "status") != "running":
             continue
+        if run_id in _executing:
+            continue  # executing here: its own next beat takes the key back
         ctx = get_run(run_id)
         if ctx is None or not ctx.claim():
             continue  # gone, still alive, or another process claimed it first
@@ -246,15 +267,15 @@ async def run(req: RunRequest, stream: bool = False) -> dict[str, object] | Resp
                         {"task": req.task}, run_config(ctx), stream_mode="updates"
                     )
                     for update in updates:
+                        ctx.check_owned()  # stop between steps if another process has it
                         for node in update.values():
                             if isinstance(node, dict):
                                 final.update(node)
                         loop.call_soon_threadsafe(queue.put_nowait, update)
-                _finish(ctx, "done", _summary(final, t0))
-                RUNS.labels("ok").inc()
+                outcome = _finish(ctx, "done", _summary(final, t0))
+                RUNS.labels("ok" if outcome == "done" else outcome).inc()
             except Exception as e:
-                _finish(ctx, "error", {"error": str(e)})
-                RUNS.labels("error").inc()
+                RUNS.labels(_finish(ctx, "error", {"error": str(e)})).inc()
                 loop.call_soon_threadsafe(queue.put_nowait, {"error": str(e)})
             finally:
                 RUN_DUR.observe(time.perf_counter() - t0)
