@@ -94,6 +94,15 @@ def start(fire: Callable[[str], None]) -> None:
     _sync()
 
 
+def stop() -> None:
+    """Stop firing schedules here: another process leads now (agents/server.py)."""
+    with _lock:
+        sched = _state["scheduler"]
+        _state.update(scheduler=None, fire=None)
+    if sched is not None:
+        sched.shutdown(wait=False)  # a run already started keeps going
+
+
 def sync() -> None:
     """Reload schedules.json into the running scheduler. The leader process calls this
     every few seconds, so schedules written by another process take effect."""

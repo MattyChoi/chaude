@@ -155,10 +155,11 @@ def describe(ev: dict[str, Any]) -> str | None:
 
 async def follow_run(key: str, run: ChatRun) -> AsyncIterator[str | None]:
     """Stream a run's progress; stop at a question (kept pending) or at the end.
-    Waits on the run's Redis stream; yields None as a keep-alive when nothing happened."""
-    ctx = get_run(run.run_id)
+    Waits on the run's Redis stream; yields None as a keep-alive when nothing happened.
+    Redis calls go through asyncio.to_thread: the client blocks the event loop otherwise."""
+    ctx = await asyncio.to_thread(get_run, run.run_id)
     if ctx is None:
-        forget_chat(key)
+        await asyncio.to_thread(forget_chat, key)
         yield "That agent run has expired. Please send the task again."
         return
     wait_ms = int(KEEPALIVE_SECONDS * 1000)
@@ -169,45 +170,62 @@ async def follow_run(key: str, run: ChatRun) -> AsyncIterator[str | None]:
                 yield f"> {line}\n"
         if not events:
             yield None  # keep-alive: the SSE writer sends a comment line
-        if pending := next(iter(ctx.pending.values()), None):
-            run.question_id = pending.id
-            save_chat(key, run)
-            label = "Approval needed" if pending.kind == "approval" else "Question from the team"
-            yield (
-                f"\n**{label}:** {pending.text}\n\n_Reply in this chat to continue the run, "
-                "or start a message with /quick, /kb or /swarm to skip the question._"
-            )
-            return  # the run keeps waiting; the next message answers it
-        status = ctx.status
-        if status == "running":
-            save_chat(key, run)  # remember how far this chat has read
-            continue
-        forget_chat(key)
-        result = ctx.result or {}
-        if status == "lost":
-            yield f"{FINAL_MARK}{LOST}"
-        elif "error" in result:
-            yield f"{FINAL_MARK}The agent run failed: {result['error']}"
-        else:
-            yield FINAL_MARK + str(result.get("final") or "(no answer)")
-        return
+        if (last := await asyncio.to_thread(run_check, key, run, ctx)) is not None:
+            yield last
+            return
+
+
+def run_check(key: str, run: ChatRun, ctx: RunContext) -> str | None:
+    """After a batch of events: the closing text if the run now waits on a question (kept
+    pending; the next message answers it) or has ended, else None to keep following."""
+    if pending := next(iter(ctx.pending.values()), None):
+        run.question_id = pending.id
+        save_chat(key, run)
+        label = "Approval needed" if pending.kind == "approval" else "Question from the team"
+        return (
+            f"\n**{label}:** {pending.text}\n\n_Reply in this chat to continue the run, "
+            "or start a message with /quick, /kb or /swarm to skip the question._"
+        )
+    status = ctx.status
+    if status == "running":
+        save_chat(key, run)  # remember how far this chat has read
+        return None
+    forget_chat(key)
+    result = ctx.result or {}
+    if status == "lost":
+        return f"{FINAL_MARK}{LOST}"
+    if "error" in result:
+        return f"{FINAL_MARK}The agent run failed: {result['error']}"
+    return FINAL_MARK + str(result.get("final") or "(no answer)")
+
+
+def start_swarm(key: str, task: str) -> ChatRun:
+    ctx = _start_run["fn"](task)
+    run = ChatRun(ctx.run_id)
+    save_chat(key, run)
+    return run
 
 
 async def swarm_reply(
     key: str, messages: list[dict[str, Any]], text: str
 ) -> AsyncIterator[str | None]:
-    ctx = _start_run["fn"](task_with_context(messages, text))
-    run = ChatRun(ctx.run_id)
-    save_chat(key, run)
+    run = await asyncio.to_thread(start_swarm, key, task_with_context(messages, text))
     async for piece in follow_run(key, run):
         yield piece
 
 
-async def resume_reply(key: str, run: ChatRun, answer: str) -> AsyncIterator[str | None]:
+def pass_answer(key: str, run: ChatRun, answer: str) -> bool:
+    """Deliver the reply to the question this chat showed; False if it's no longer open."""
     ctx = get_run(run.run_id)
-    if ctx and run.question_id and ctx.answer(run.question_id, answer):
-        run.question_id = None
-        save_chat(key, run)
+    if not (ctx and run.question_id and ctx.answer(run.question_id, answer)):
+        return False
+    run.question_id = None
+    save_chat(key, run)
+    return True
+
+
+async def resume_reply(key: str, run: ChatRun, answer: str) -> AsyncIterator[str | None]:
+    if await asyncio.to_thread(pass_answer, key, run, answer):
         yield "> Answer passed to the team; continuing.\n"
     async for piece in follow_run(key, run):
         yield piece

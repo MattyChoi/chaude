@@ -505,6 +505,23 @@ def main() -> None:
 
         server.graph = cast(Any, AskingGraph())
         tc = TestClient(server.app)
+
+        # The async endpoints must make their Redis calls off the event loop (to_thread).
+        import asyncio as aio
+        import traceback
+
+        on_loop: list[str] = []
+        real_r = cast(Any, context).r
+
+        def r_off_loop() -> Any:
+            try:
+                aio.get_running_loop()
+            except RuntimeError:  # a worker thread: fine
+                return real_r()
+            on_loop.append("".join(traceback.format_stack(limit=4)[:-1]))
+            return real_r()
+
+        cast(Any, context).r = cast(Any, server).r = r_off_loop
         rid = tc.post("/runs", json={"task": "deploy"}).json()["run_id"]
         for _ in range(100):
             s = tc.get(f"/runs/{rid}").json()
@@ -565,6 +582,9 @@ def main() -> None:
             time.sleep(0.05)
         assert s["status"] == "error" and s["result"] == {"error": "boom"}, s
         print("ok  /run + /run?stream: non-interactive, node updates streamed, errors reported")
+        cast(Any, context).r = cast(Any, server).r = real_r
+        assert not on_loop, "Redis called on the event loop:\n" + "\n".join(on_loop[:3])
+        print("ok  /run, /runs: no Redis call blocks the event loop")
 
         # ------------------------------------------------------------- browser
         assert "not configured" in REGISTRY["browser_open"].invoke(

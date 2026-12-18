@@ -6,12 +6,14 @@ this file in a subprocess so its environment never leaks into other tests).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
 import tempfile
 import threading
 import time
+import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -179,6 +181,22 @@ def main() -> None:
 
     chat.install(app, start_run)
     tc = TestClient(app)
+
+    # Every Redis call the endpoints make must run off the event loop (asyncio.to_thread):
+    # the client blocks, and one chat's call would stall every other chat's stream. Calls made
+    # on the loop thread are recorded here and checked once the endpoint tests are done.
+    on_loop: list[str] = []
+    real_r = context.r
+
+    def r_off_loop():
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:  # a worker thread: fine
+            return real_r()
+        on_loop.append("".join(traceback.format_stack(limit=4)[:-1]))
+        return real_r()
+
+    context.r = chat.r = r_off_loop
     ids = [m["id"] for m in tc.get("/v1/models").json()["data"]]
     assert ids == ["qwen4-auto", "qwen4-swarm"], ids
 
@@ -349,6 +367,10 @@ def main() -> None:
     text = say(hdr, history, "3.12")
     assert text.endswith("Built for Python 3.12"), text
     print("ok  restart, not asked yet: the chat waits for the question and shows it")
+
+    context.r = chat.r = real_r
+    assert not on_loop, "Redis called on the event loop:\n" + "\n".join(on_loop[:3])
+    print("ok  no Redis call blocks the event loop")
 
     # ------------------------------- is the reply an answer? rules, classifier, fallback
     q = "Which Python version should the CLI target?"

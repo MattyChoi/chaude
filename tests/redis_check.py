@@ -259,6 +259,19 @@ def main() -> None:
     assert late.result and late.result["final"] == "final", late.result
     print("ok  resume: a crashed run continues from its checkpoint; finished workers aren't redone")
 
+    # A run whose process died before its first checkpoint (e.g. while waiting for the GPU)
+    # has nothing to continue from: resuming it starts the task over.
+    calls.clear()
+    early = context.new_run("died before the first node finished")
+    assert not checkpoint_keys(early.run_id)
+    r().delete(key(early.run_id, "alive"))
+    assert early.run_id in server.resume_lost_runs()
+    wait_for(lambda: early.status != "running", "the restarted run")
+    assert early.status == "done" and early.result, (early.status, early.result)
+    assert early.result["final"] == "final", early.result
+    assert sorted(calls) == ["A", "B"], calls  # planned and worked from the start
+    print("ok  resume, no checkpoint yet: the run starts over instead of ending empty")
+
     # A run that finishes between the watcher's status check and its claim isn't resumed.
     # finish() deletes the alive key, so a plain SET NX would succeed; claim() must also see
     # that the run is no longer running. get_run is what the watcher calls in that gap.
@@ -430,6 +443,52 @@ def main() -> None:
     assert started == ["start"], started  # two candidates, one leader
     assert str(r().get(server.LEADER_KEY)).startswith(context.me())
     print("ok  scheduler: one leader starts APScheduler")
+
+    # A leader that finds another process holding the key (its own expired, say after a long
+    # pause) stops its scheduler, so schedules don't fire in two processes. The renewal never
+    # overwrites the other process's key.
+    stopped: list[str] = []
+    server.scheduler.stop = lambda: stopped.append("stop")
+    started.clear()
+    r().delete(server.LEADER_KEY)
+    stop = threading.Event()
+    leader = threading.Thread(target=server.lead_scheduler, args=(stop, 0.05))
+    leader.start()
+    wait_for(lambda: started == ["start"], "the leader to start")
+    r().set(server.LEADER_KEY, "other-process:abc123")  # took over after this one's expired
+    wait_for(lambda: stopped == ["stop"], "the old leader to step down")
+    assert r().get(server.LEADER_KEY) == "other-process:abc123"
+    stop.set()
+    leader.join(5)
+    print("ok  scheduler: a leader that lost the key stops its scheduler")
+
+    # Redis unreachable: the leader can't renew, so after most of LEADER_TTL it assumes another
+    # process may have taken over and steps down. The loop survives the errors and leads again
+    # once Redis is back.
+    stopped.clear(), started.clear()
+    r().delete(server.LEADER_KEY)
+    real_server_r, server.LEADER_TTL = server.r, 0.6
+
+    def unreachable():
+        raise ConnectionError("Redis is down")
+
+    stop = threading.Event()
+    leader = threading.Thread(target=server.lead_scheduler, args=(stop, 0.05))
+    leader.start()
+    try:
+        wait_for(lambda: started == ["start"], "the leader to start")
+        server.r = unreachable
+        t0 = time.monotonic()
+        wait_for(lambda: stopped == ["stop"], "the leader to step down")
+        assert time.monotonic() - t0 < 0.6, "it should step down before its key could expire"
+        server.r = real_server_r
+        r().delete(server.LEADER_KEY)
+        wait_for(lambda: started == ["start", "start"], "it to lead again")
+    finally:
+        server.r, server.LEADER_TTL = real_server_r, 30
+        stop.set()
+        leader.join(5)
+    print("ok  scheduler: an unreachable Redis makes the leader step down, then lead again")
 
     print("\nALL REDIS TESTS PASSED")
 

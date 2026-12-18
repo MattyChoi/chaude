@@ -143,8 +143,12 @@ def _execute(ctx: RunContext, resume: bool = False) -> dict[str, Any]:
         with run_slot(ctx):
             # stream, not invoke: between steps this checks that the run is still ours.
             # "values" yields the whole state after each step; the last one is invoke's result.
-            inp: SwarmInput | None = None if resume else {"task": ctx.task}
-            for state in graph.stream(inp, config=run_config(ctx), stream_mode="values"):
+            # None continues from the last checkpoint. A run lost before its first one (its
+            # process died while it waited for the GPU, say) has none: start the task over.
+            config = run_config(ctx)
+            from_checkpoint = resume and checkpointer.get_tuple(config) is not None
+            inp: SwarmInput | None = None if from_checkpoint else {"task": ctx.task}
+            for state in graph.stream(inp, config=config, stream_mode="values"):
                 out = state
                 ctx.check_owned()
         summary = _summary(out, t0)
@@ -210,23 +214,45 @@ def resume_lost_runs() -> list[str]:
     return resumed
 
 
-def lead_scheduler(stop: threading.Event | None = None) -> None:
+def lead_scheduler(stop: threading.Event | None = None, every: float = 10) -> None:
     """Only one process runs the scheduler: whoever holds scheduler:leader. The others check
-    every 10 s and take over if the leader stops renewing the key."""
-    ident, leading = f"{me()}:{uuid.uuid4().hex[:6]}", False
+    every `every` s and take over if the leader stops renewing the key.
+
+    The leader stops its scheduler when another process holds the key (its own expired, after
+    a long pause say), or when it couldn't renew for LEADER_TTL - every seconds (Redis
+    unreachable: its key may be about to expire and someone else to take over). Either way
+    schedules never fire in two processes for longer than one check."""
+    ident, leading, renewed = f"{me()}:{uuid.uuid4().hex[:6]}", False, 0.0
     while not (stop and stop.is_set()):
-        if r().set(LEADER_KEY, ident, nx=True, ex=LEADER_TTL) or r().get(LEADER_KEY) == ident:
-            r().expire(LEADER_KEY, LEADER_TTL)
-            if not leading:
+        ms = max(int(LEADER_TTL * 1000), 1)
+        try:
+            # IFEQ renews only our own key; NX takes it only if nobody holds it.
+            holds = bool(
+                r().set(LEADER_KEY, ident, ifeq=ident, px=ms)
+                or r().set(LEADER_KEY, ident, nx=True, px=ms)
+            )
+            if holds:
+                renewed = time.monotonic()
+        except Exception:
+            log.exception("scheduler leader check failed")
+            holds = leading and time.monotonic() - renewed < LEADER_TTL - every
+        try:
+            if holds and not leading:
                 scheduler.start(_fire_scheduled)
                 leading = True
                 log.info("this process runs the scheduler")
-            else:
+            elif holds:
                 scheduler.sync()  # pick up schedules other processes wrote to the file
+            elif leading:
+                scheduler.stop()
+                leading = False
+                log.warning("this process no longer runs the scheduler")
+        except Exception:
+            log.exception("scheduler start/sync/stop failed")
         if stop:
-            stop.wait(10)
+            stop.wait(every)
         else:
-            time.sleep(10)
+            time.sleep(every)
 
 
 def watch_lost_runs(stop: threading.Event | None = None, every: float = HEARTBEAT / 3) -> None:
@@ -253,7 +279,8 @@ def _startup() -> None:
 # ------------------------------------------------------------------ routes
 @app.post("/run", response_model=None)
 async def run(req: RunRequest, stream: bool = False) -> dict[str, object] | Response:
-    ctx = new_run(req.task, resumable=False)  # the result only goes back over this request
+    # Not resumable: the result only goes back over this request.
+    ctx = await asyncio.to_thread(new_run, req.task, resumable=False)
     if not stream:
         out = await asyncio.to_thread(_execute, ctx)
         if "error" in out:
@@ -298,7 +325,8 @@ async def run(req: RunRequest, stream: bool = False) -> dict[str, object] | Resp
 
 @app.post("/runs")
 async def create_run(req: RunRequest) -> dict[str, str]:
-    return {"run_id": start_background(req.task, interactive=True).run_id}
+    ctx = await asyncio.to_thread(start_background, req.task, interactive=True)
+    return {"run_id": ctx.run_id}
 
 
 @app.get("/runs/{run_id}")
