@@ -64,6 +64,20 @@ services:
       llama-server:
         condition: service_healthy
 
+  tailscale:
+    image: tailscale/tailscale:latest
+    hostname: chaude
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY}
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_USERSPACE=true
+      - TS_AUTH_ONCE=true
+      - TS_SERVE_CONFIG=/config/serve.json
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      - ./tailscale/serve.json:/config/serve.json:ro
+    restart: unless-stopped
+
   # The real Ollama daemon
   #
   # Real Ollama has its own engine and model store. It CANNOT share the 4090
@@ -83,6 +97,25 @@ services:
   #     - ollama-data:/root/.ollama
   #   ports:
   #     - "11435:11434"
+
+  # ---------------------------------------------------- run state (Step 14)
+  redis:
+    image: redis:8
+    restart: unless-stopped
+    command: >
+      redis-server --requirepass ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+      --appendonly yes --appendfsync everysec
+      --maxmemory 512mb --maxmemory-policy noeviction
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    volumes:
+      - redis-data:/data
+    networks: [state-net]                     # agents only; no port published
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
   # ------------------------------------------------------------- agent swarm
   agents:
@@ -109,19 +142,23 @@ services:
       AGENT_APPROVE_TOOLS: ${AGENT_APPROVE_TOOLS:-schedule_task,browser_type}
       AGENT_MAX_TOOL_STEPS: ${AGENT_MAX_TOOL_STEPS:-15}
       AGENT_CONTEXT_BUDGET: ${AGENT_CONTEXT_BUDGET:-24000}
+      AGENT_MAX_ROUNDS: ${AGENT_MAX_ROUNDS:-2}
+      CHAT_ROUTE_NOTES: ${CHAT_ROUTE_NOTES:-true}
       TZ: ${TZ:-UTC}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0   # run state + checkpoints
     volumes:
       - ./workspace:/workspace
       - agent-state:/state
       - ./mcp:/config:ro
     ports:
       - "127.0.0.1:8200:8200"                   # workers can run code: never expose to the LAN
-    networks: [default, sandbox-net]
+    networks: [default, sandbox-net, state-net]
     depends_on:
-      - ollama-shim
-      - sandbox
-      - searxng
-      - browser
+      ollama-shim: {condition: service_started}
+      sandbox: {condition: service_started}
+      searxng: {condition: service_started}
+      browser: {condition: service_started}
+      redis: {condition: service_healthy}
 
   # Runs model-written code. Only reachable on sandbox-net, which has no route to the
   # internet or to your other services. Everything else here limits the damage of bad code.
@@ -233,8 +270,8 @@ services:
     restart: unless-stopped
     environment:
       # Talk to the shim's OpenAI-compatible API, inside the compose network
-      OPENAI_API_BASE_URLS: http://ollama-shim:11434/v1;http://rag-api:8300/v1
-      OPENAI_API_KEYS: sk-local;sk-local       # any values; nothing checks them
+      OPENAI_API_BASE_URLS: http://ollama-shim:11434/v1;http://rag-api:8300/v1;http://agents:8200/v1
+      OPENAI_API_KEYS: sk-local;sk-local;sk-local       # any values; nothing checks them
       ENABLE_FORWARD_USER_INFO_HEADERS: "true" # sends X-OpenWebUI-User-Email -> RAG permission filtering
       ENABLE_OLLAMA_API: "false"                  # otherwise the model can show up twice
       WEBUI_SECRET_KEY: ${WEBUI_SECRET_KEY}
@@ -281,7 +318,9 @@ services:
 
 volumes:
   agent-state:
+  redis-data:
   ollama-data:
+  tailscale-state:
   open-webui-data:
   prometheus-data:
   grafana-data:
@@ -293,3 +332,5 @@ volumes:
 networks:
   sandbox-net:
     internal: true    # no internet access for anything attached only to this network
+  state-net:
+    internal: true    # Redis and the agents service only

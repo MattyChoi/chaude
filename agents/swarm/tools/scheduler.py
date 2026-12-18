@@ -3,6 +3,10 @@
 Schedules live in AGENT_STATE_DIR/schedules.json so they survive restarts and you can read
 or edit them by hand. agents/server.py starts the scheduler with a callback that launches a
 normal (unattended) swarm run for each firing.
+
+Every agents process shares the file, so changes to it hold a Redis lock (schedules:file) as
+well as this process's thread lock; otherwise two processes adding a schedule at once could
+each save their own copy and one schedule would be lost.
 """
 
 from __future__ import annotations
@@ -10,7 +14,8 @@ from __future__ import annotations
 import json
 import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -22,13 +27,15 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 from agents.swarm.context import ctx_from
+from agents.swarm.runstore import r
 from agents.swarm.tools.base import STATE_DIR
 
 FILE = STATE_DIR / "schedules.json"
 MAX_SCHEDULES = int(os.environ.get("AGENT_MAX_SCHEDULES", "20"))
 TZ = os.environ.get("TZ", "UTC")
-_lock = threading.Lock()
+_lock = threading.Lock()  # this process's threads: the file and the running scheduler
 _state: dict[str, Any] = {"scheduler": None, "fire": None}
+FILE_LOCK, FILE_LOCK_TTL = "schedules:file", 10  # seconds; a change takes milliseconds
 
 
 def _load() -> dict[str, dict[str, str]]:
@@ -43,6 +50,20 @@ def _save(data: dict[str, dict[str, str]]) -> None:
     tmp = Path(str(FILE) + ".tmp")
     tmp.write_text(json.dumps(data, indent=2))
     tmp.replace(FILE)  # atomic: a crash never leaves a half-written file
+
+
+@contextmanager
+def _changing_file() -> Iterator[None]:
+    """Hold the file for a read-modify-write: the Redis lock keeps other agents processes out,
+    _lock this process's other threads (including sync(), which takes only _lock). Raises
+    redis.exceptions.LockError if another process holds it for FILE_LOCK_TTL seconds."""
+    with r().lock(FILE_LOCK, timeout=FILE_LOCK_TTL, blocking_timeout=FILE_LOCK_TTL), _lock:
+        yield
+
+
+def _check_limit(data: dict[str, dict[str, str]], name: str) -> None:
+    if name not in data and len(data) >= MAX_SCHEDULES:
+        raise ValueError(f"limit of {MAX_SCHEDULES} schedules reached; cancel one first")
 
 
 def _sync() -> None:
@@ -73,6 +94,13 @@ def start(fire: Callable[[str], None]) -> None:
     _sync()
 
 
+def sync() -> None:
+    """Reload schedules.json into the running scheduler. The leader process calls this
+    every few seconds, so schedules written by another process take effect."""
+    with _lock:
+        _sync()
+
+
 def jobs() -> list[str]:
     sched = _state["scheduler"]
     return [] if sched is None else [j.id for j in sched.get_jobs()]
@@ -91,16 +119,14 @@ def schedule_task(name: str, cron: str, task: str, config: RunnableConfig) -> st
     CronTrigger.from_crontab(cron, timezone=TZ)  # raises on a bad expression
     if not name.replace("-", "").replace("_", "").isalnum():
         raise ValueError("name may use letters, digits, - and _ only")
-    with _lock:
-        data = _load()
-        if name not in data and len(data) >= MAX_SCHEDULES:
-            raise ValueError(f"limit of {MAX_SCHEDULES} schedules reached; cancel one first")
+    _check_limit(_load(), name)  # fail before asking for approval; checked again below
     summary = f"'{name}' at '{cron}' ({TZ}): {task[:300]}"
     ok, why = ctx_from(config).approve("schedule_task", summary)
     if not ok:
         return f"Not scheduled: {why}."
-    with _lock:
+    with _changing_file():
         data = _load()
+        _check_limit(data, name)  # another schedule may have been added while we waited
         data[name] = {"cron": cron, "task": task}
         _save(data)
         _sync()
@@ -117,7 +143,7 @@ def list_schedules() -> str:
 @tool
 def cancel_schedule(name: str) -> str:
     """Delete a scheduled task by name."""
-    with _lock:
+    with _changing_file():
         data = _load()
         if data.pop(name, None) is None:
             return f"no schedule named {name}"

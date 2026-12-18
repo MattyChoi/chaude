@@ -64,10 +64,8 @@ def delegate(role: str, instruction: str, config: RunnableConfig) -> str:
     if ws.get("depth", 0) >= 1:
         return "helpers can't delegate further; do this part yourself"
     ctx = ctx_from(config)
-    with ctx.lock:
-        if ctx.delegations >= MAX_DELEGATIONS:
-            return "delegation budget for this run is used up; do this part yourself"
-        ctx.delegations += 1
+    if ctx.add_delegation() > MAX_DELEGATIONS:  # atomic across workers and processes
+        return "delegation budget for this run is used up; do this part yourself"
     ctx.log("delegate", role=role, instruction=instruction[:200])
     depth = int(ws.get("depth", 0)) + 1
     return graph.run_worker(role, instruction, str(ws.get("task", "")), ctx.run_id, depth=depth)

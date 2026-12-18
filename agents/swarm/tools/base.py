@@ -254,9 +254,7 @@ def todo_write(todos: list[dict[str, str]], config: RunnableConfig) -> str:
                 "owner": t.get("owner", ""),
             }
         )
-    with ctx.lock:
-        ctx.todos = clean
-    ctx.log("todos", todos=clean)
+    ctx.set_todos(clean)  # stored in Redis and logged as a "todos" event
     return _render_todos(clean)
 
 

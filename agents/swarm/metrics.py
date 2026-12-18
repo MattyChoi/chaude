@@ -27,6 +27,7 @@ ACTIVE = Gauge("agent_active_workers", "Workers currently executing")
 REVISIONS = Histogram(
     "agent_revisions", "Critic revision loops per run", buckets=(0, 1, 2, 3, 4, 5)
 )
+ROUNDS = Histogram("agent_rounds", "Worker rounds per run", buckets=(1, 2, 3, 4, 5))
 
 
 @contextmanager

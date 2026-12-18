@@ -1,22 +1,43 @@
-"""Per-run state shared by every tool in one swarm run.
+"""Per-run state shared by every tool in one swarm run, kept in Redis.
 
 LangGraph hands each node a RunnableConfig. We put a run id in
 config["configurable"]["run_id"]; tools declare a `config: RunnableConfig` parameter
 (LangChain injects it and hides it from the model) and look up the RunContext here. That
 gives tools a place for the todo list, delegation budget, the "ask the user" channel and
 approval decisions, without globals leaking between concurrent runs.
+
+The state itself lives in Redis (keys in runstore.py), not in this object: a RunContext is
+just a run id with methods. Any process can load any run with get_run(), stream its events,
+and answer its questions, and runs outlive a restart of the agents service.
 """
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
+
+from agents.swarm.runstore import (
+    EVENTS_MAX,
+    HEARTBEAT,
+    KEEP_FINISHED,
+    RUN_TTL,
+    SKIPPED,
+    key,
+    me,
+    r,
+)
+
+log = logging.getLogger("swarm.context")
 
 ASK_TIMEOUT = float(os.environ.get("AGENT_ASK_TIMEOUT", "600"))  # seconds to wait for a human
 # Tools that need a human "yes" before they run. MCP servers can also opt in from mcp.json.
@@ -26,7 +47,6 @@ APPROVE_TOOLS = {
     if t.strip()
 }
 APPROVAL_MODE = os.environ.get("AGENT_APPROVAL_MODE", "ask")  # ask | auto | deny
-KEEP_FINISHED = 3600  # seconds a finished run stays queryable
 
 
 @dataclass
@@ -34,51 +54,163 @@ class Question:
     id: str
     text: str
     kind: str = "question"  # question | approval
-    answer: str | None = None
-    event: threading.Event = field(default_factory=threading.Event)
 
 
 @dataclass
 class RunContext:
     run_id: str
     interactive: bool = False  # True when a person can answer questions (POST /runs)
-    todos: list[dict[str, str]] = field(default_factory=list)
-    delegations: int = 0
-    events: list[dict[str, Any]] = field(default_factory=list)
-    pending: dict[str, Question] = field(default_factory=dict)
-    lock: threading.Lock = field(default_factory=threading.Lock)
-    task: str = ""
-    status: str = "running"  # running | done | error
-    result: dict[str, Any] | None = None
-    started: float = field(default_factory=time.time)
-    finished: float | None = None
 
+    # ------------------------------------------------------------- run record
+    def _field(self, name: str) -> str | None:
+        value: str | None = r().hget(key(self.run_id), name)  # type: ignore[assignment]
+        return value
+
+    @property
+    def task(self) -> str:
+        return self._field("task") or ""
+
+    @property
+    def status(self) -> str:
+        """running | done | error | lost. Lost: it says running, but no process is."""
+        status = self._field("status") or "lost"
+        if status == "running" and not r().exists(key(self.run_id, "alive")):
+            return "lost"
+        return status
+
+    @property
+    def result(self) -> dict[str, Any] | None:
+        raw = self._field("result")
+        return json.loads(raw) if raw else None
+
+    @property
+    def started(self) -> float:
+        return float(self._field("started") or 0)
+
+    @property
+    def finished(self) -> float | None:
+        raw = self._field("finished")
+        return float(raw) if raw else None
+
+    @property
+    def todos(self) -> list[dict[str, str]]:
+        todos: list[dict[str, str]] = json.loads(self._field("todos") or "[]")
+        return todos
+
+    def set_todos(self, todos: list[dict[str, str]]) -> None:
+        r().hset(key(self.run_id), "todos", json.dumps(todos))
+        self.log("todos", todos=todos)
+
+    @property
+    def delegations(self) -> int:
+        return int(self._field("delegations") or 0)
+
+    @delegations.setter
+    def delegations(self, n: int) -> None:
+        r().hset(key(self.run_id), "delegations", n)
+
+    def add_delegation(self) -> int:
+        """Atomic: two workers delegating at once can't both slip under the limit."""
+        return int(r().hincrby(key(self.run_id), "delegations", 1))
+
+    def finish(self, status: str, result: dict[str, Any]) -> None:
+        """Store the outcome, start the 'keep for an hour' clock, wake every reader."""
+        p = r().pipeline()
+        p.hset(
+            key(self.run_id),
+            mapping={
+                "status": status,
+                "result": json.dumps(result, default=str),
+                "finished": time.time(),
+            },
+        )
+        for part in ("", "events", "pending"):
+            p.expire(key(self.run_id, part), KEEP_FINISHED)
+        p.delete(key(self.run_id, "alive"))
+        p.execute()
+        self.log("finished", status=status)
+
+    # ------------------------------------------------------------------ events
     def log(self, kind: str, **data: Any) -> None:
-        with self.lock:
-            self.events.append({"t": round(time.time(), 3), "kind": kind, **data})
+        ev = {"t": round(time.time(), 3), "kind": kind, **data}
+        stream = key(self.run_id, "events")
+        p = r().pipeline()
+        p.xadd(stream, {"e": json.dumps(ev, default=str)}, maxlen=EVENTS_MAX, approximate=True)
+        p.expire(stream, RUN_TTL, nx=True)  # only when it has no TTL yet
+        p.execute()
+
+    def events_since(
+        self, last_id: str = "0-0", block_ms: int | None = None
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Events after last_id and the id to pass next time. block_ms waits for new ones."""
+        got: Any = r().xread({key(self.run_id, "events"): last_id}, count=500, block=block_ms)
+        events: list[dict[str, Any]] = []
+        for _stream, entries in got or []:
+            for entry_id, fields in entries:
+                events.append(json.loads(fields["e"]))
+                last_id = entry_id
+        return events, last_id
+
+    @property
+    def events(self) -> list[dict[str, Any]]:
+        """Every event so far (tests and small tools; streaming readers use events_since)."""
+        entries: Any = r().xrange(key(self.run_id, "events"))
+        return [json.loads(fields["e"]) for _id, fields in entries]
 
     # ------------------------------------------------------------ human channel
+    @property
+    def pending(self) -> dict[str, Question]:
+        """Open questions, by id."""
+        raw: dict[str, str] = r().hgetall(key(self.run_id, "pending"))  # type: ignore[assignment]
+        out = {}
+        for qid, value in raw.items():
+            q = json.loads(value)
+            out[qid] = Question(qid, q["text"], q.get("kind", "question"))
+        return out
+
     def ask(self, text: str, kind: str = "question") -> str | None:
         """Block this worker until a person answers, or return None if nobody can."""
         if not self.interactive:
             return None
-        q = Question(id=uuid.uuid4().hex[:8], text=text, kind=kind)
-        with self.lock:
-            self.pending[q.id] = q
-        self.log("asked", question_id=q.id, question_type=kind, text=text)
-        answered = q.event.wait(ASK_TIMEOUT)
-        with self.lock:
-            self.pending.pop(q.id, None)
-        return q.answer if answered else None
+        qid = uuid.uuid4().hex[:8]
+        pending = key(self.run_id, "pending")
+        p = r().pipeline()
+        p.hset(pending, qid, json.dumps({"text": text, "kind": kind}))
+        p.expire(pending, RUN_TTL)
+        p.execute()
+        # Logged after the HSET: a reader woken by this event always finds the question.
+        self.log("asked", question_id=qid, question_type=kind, text=text)
+        got: Any = r().blpop([key(self.run_id, f"answer:{qid}")], timeout=ASK_TIMEOUT)
+        r().hdel(pending, qid)
+        if not got or got[1] == SKIPPED:
+            return None
+        answer: str = got[1]
+        return answer
+
+    def _deliver(self, question_id: str, text: str) -> bool:
+        """Push the reply for the waiting worker. The question leaves `pending` here, not
+        when the worker wakes, so a reader never sees an answered question as still open.
+        HDEL returns 1 for exactly one caller, so two answers can't both be delivered."""
+        if not r().hdel(key(self.run_id, "pending"), question_id):
+            return False
+        answer_key = key(self.run_id, f"answer:{question_id}")
+        p = r().pipeline()
+        p.rpush(answer_key, text)
+        p.expire(answer_key, max(int(ASK_TIMEOUT), 1))
+        p.execute()
+        return True
 
     def answer(self, question_id: str, text: str) -> bool:
-        with self.lock:
-            q = self.pending.get(question_id)
-        if not q:
+        if not self._deliver(question_id, text):
             return False
-        q.answer = text
-        q.event.set()
         self.log("answered", question_id=question_id)
+        return True
+
+    def skip(self, question_id: str) -> bool:
+        """Wake the waiting worker with no answer, as if the question had timed out."""
+        if not self._deliver(question_id, SKIPPED):
+            return False
+        self.log("skipped", question_id=question_id)
         return True
 
     def approve(self, tool: str, summary: str, force: bool = False) -> tuple[bool, str]:
@@ -96,34 +228,82 @@ class RunContext:
         self.log("approval", tool=tool, approved=ok)
         return ok, "approved by user" if ok else "declined by user"
 
+    # --------------------------------------------------------------- liveness
+    def beat(self) -> None:
+        r().set(key(self.run_id, "alive"), me(), ex=HEARTBEAT)
 
-_RUNS: dict[str, RunContext] = {}
-_RUNS_LOCK = threading.Lock()
+    def claim(self) -> bool:
+        """Take over a lost run: true for exactly one caller while nobody heartbeats it."""
+        return bool(r().set(key(self.run_id, "alive"), me(), nx=True, ex=HEARTBEAT))
+
+
+@contextmanager
+def heartbeat(ctx: RunContext, also: Callable[[], None] | None = None) -> Iterator[None]:
+    """Keep ctx's alive key fresh while the block runs (and call `also`, e.g. to renew a
+    lock). A run whose process dies stops beating and reads as lost after HEARTBEAT s."""
+    stop = threading.Event()
+
+    def loop() -> None:
+        # One failed beat must not end the thread: the run would read as lost while it is
+        # still running, and the next process to start would resume it a second time. The
+        # beat and `also` are tried separately so one failing doesn't skip the other.
+        while not stop.wait(HEARTBEAT / 3):
+            try:
+                ctx.beat()
+            except Exception:
+                log.exception("heartbeat for run %s failed; retrying", ctx.run_id)
+            if also:
+                try:
+                    also()
+                except Exception:
+                    log.exception("heartbeat callback for run %s failed", ctx.run_id)
+
+    ctx.beat()
+    t = threading.Thread(target=loop, daemon=True, name=f"beat-{ctx.run_id}")
+    t.start()
+    try:
+        yield
+    finally:
+        stop.set()
 
 
 def new_run(task: str = "", interactive: bool = False) -> RunContext:
-    ctx = RunContext(run_id=uuid.uuid4().hex[:12], interactive=interactive, task=task)
-    now = time.time()
-    with _RUNS_LOCK:
-        for rid in [r for r, c in _RUNS.items() if c.finished and now - c.finished > KEEP_FINISHED]:
-            del _RUNS[rid]
-        _RUNS[ctx.run_id] = ctx
+    ctx = RunContext(run_id=uuid.uuid4().hex[:12], interactive=interactive)
+    p = r().pipeline()
+    p.hset(
+        key(ctx.run_id),
+        mapping={
+            "task": task,
+            "status": "running",
+            "interactive": int(interactive),
+            "started": time.time(),
+        },
+    )
+    p.expire(key(ctx.run_id), RUN_TTL)
+    # Alive from the start, so a run isn't "lost" in the moment before its thread beats.
+    p.set(key(ctx.run_id, "alive"), me(), ex=HEARTBEAT)
+    p.execute()
     return ctx
 
 
 def run_config(ctx: RunContext) -> RunnableConfig:
-    """Pass this to graph.invoke/stream so every node and tool finds the run."""
-    return {"configurable": {"run_id": ctx.run_id}}
+    """Pass this to graph.invoke/stream so every node and tool finds the run. thread_id is
+    what the checkpointer files this run's checkpoints under."""
+    return {"configurable": {"run_id": ctx.run_id, "thread_id": ctx.run_id}}
 
 
 def get_run(run_id: str) -> RunContext | None:
-    return _RUNS.get(run_id)
+    """Any process can load any run: the state lives in Redis, not in this process."""
+    interactive = r().hget(key(run_id), "interactive")
+    if interactive is None:
+        return None
+    return RunContext(run_id, interactive=interactive == "1")
 
 
 def ctx_from(config: RunnableConfig | None) -> RunContext:
     """The run this tool call belongs to; a private one for direct calls and tests."""
     run_id = ((config or {}).get("configurable") or {}).get("run_id")
-    ctx = _RUNS.get(run_id) if run_id else None
+    ctx = get_run(run_id) if run_id else None
     # Not registered: a run started without run_config gets a private, non-interactive context.
     return ctx or RunContext(run_id=run_id or uuid.uuid4().hex[:12])
 
