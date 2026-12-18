@@ -35,7 +35,11 @@ from langchain_core.messages import AIMessage  # noqa: E402
 import agents.swarm.graph as graph  # noqa: E402
 from agents import chat, router  # noqa: E402
 from agents.swarm import context  # noqa: E402
+from agents.swarm.runstore import r  # noqa: E402
 from agents.swarm.tasks import ANSWER_CHECK, CRITIC, PLANNER, REVIEW, ROUTER, SYNTH  # noqa: E402
+
+if os.environ.get("REDIS_FLUSH_OK") == "1":
+    r().flushdb()  # a throwaway test Redis (tests/conftest.py): fixed chat ids start clean
 
 
 class Scripted:
@@ -168,14 +172,12 @@ def main() -> None:
             ctx.log("plan", subtasks=[{"role": "coder", "instruction": "write it"}])
             ctx.log("tool", node="worker:coder", tool="run_shell", status="ok")
             reply = ctx.ask("Which Python version?")
-            ctx.result = {"final": f"Built for Python {reply}"}
-            ctx.status, ctx.finished = "done", time.time()
+            ctx.finish("done", {"final": f"Built for Python {reply}"})
 
         threading.Thread(target=work, daemon=True).start()
         return ctx
 
     chat.install(app, start_run)
-    chat.POLL_SECONDS = 0.05
     tc = TestClient(app)
     ids = [m["id"] for m in tc.get("/v1/models").json()["data"]]
     assert ids == ["qwen4-auto", "qwen4-swarm"], ids
@@ -248,7 +250,7 @@ def main() -> None:
     text, done = sse_text(tc.post("/v1/chat/completions", json=second, headers=chat_id).text)
     assert done and "continuing" in text and text.endswith("Built for Python 3.12"), text
     assert len(started) == 1  # the answer went to the waiting run; no new run started
-    assert "chat-42" not in chat._CHATS
+    assert chat.load_chat("chat-42") is None
     print("ok  swarm in chat: progress streamed, question asked, answer resumes the same run")
 
     # ------------------------------------- endpoints: the user ignores the question
@@ -258,7 +260,9 @@ def main() -> None:
         body = {"model": "qwen4-swarm", "stream": True, "messages": messages}
         text, _ = sse_text(tc.post("/v1/chat/completions", json=body, headers=hdr).text)
         assert "Which Python version?" in text, text
-        ctx = context.get_run(chat._CHATS[chat_id].run_id)
+        followed = chat.load_chat(chat_id)
+        assert followed is not None, f"chat {chat_id} follows no run"
+        ctx = context.get_run(followed.run_id)
         assert ctx is not None, f"no run registered for {chat_id}"
         history = [*messages, {"role": "assistant", "content": text}]
         return hdr, history, ctx
@@ -281,7 +285,7 @@ def main() -> None:
     text = say(hdr, history, "thanks!")
     assert "timed out" in text and "Built for Python None" in text, text
     assert text.endswith("Hello world"), text  # the new message is answered, not swallowed
-    assert "chat-43" not in chat._CHATS and len(started) == runs_before + 1
+    assert chat.load_chat("chat-43") is None and len(started) == runs_before + 1
     print("ok  ignored question: timeout noted, earlier result shown, new message still answered")
 
     context.ASK_TIMEOUT = 600
@@ -295,7 +299,7 @@ def main() -> None:
     assert ctx.result == {"final": "Built for Python None"}  # the run got no answer
     text = say(hdr, history, "thanks!")
     assert "Built for Python None" in text and text.endswith("Hello world"), text
-    assert "chat-44" not in chat._CHATS
+    assert chat.load_chat("chat-44") is None
     print("ok  override skips the question; Open WebUI task calls never answer it")
 
     # ------------------------------- is the reply an answer? rules, classifier, fallback
@@ -332,10 +336,10 @@ def main() -> None:
     ), text
     print("ok  in chat: a new request skips the question, a long real answer resumes the run")
 
-    chat._CHATS["chat-45"] = chat.ChatRun("gone", question_id="q1")
+    chat.save_chat("chat-45", chat.ChatRun("gone", question_id="q1"))
     text = say({"X-OpenWebUI-Chat-Id": "chat-45"}, [], "thanks!")
     assert "expired" in text and text.endswith("Hello world"), text
-    assert "chat-45" not in chat._CHATS
+    assert chat.load_chat("chat-45") is None
     print("ok  expired run: noted once, then the message is routed normally")
 
     task = chat.task_with_context(

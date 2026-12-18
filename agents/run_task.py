@@ -50,7 +50,7 @@ def main() -> None:
     )
     run_id = call("POST", "/runs", {"task": task})["run_id"]
     print(f"run {run_id} started\n")
-    since, answered = 0, set()
+    since, answered = "0-0", set()  # a Redis stream id
     while True:
         s = call("GET", f"/runs/{run_id}?since={since}")
         for ev in s["events"]:

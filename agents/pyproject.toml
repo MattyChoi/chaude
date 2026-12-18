@@ -11,9 +11,11 @@ dependencies = [
     "langchain-ollama>=1.0,<2",
     "langchain-openai>=1.0,<2",
     "langgraph>=1.0,<2",
+    "langgraph-checkpoint-redis>=0.6.0",
     "prometheus-client>=0.26.0",
     "pydantic>=2.14.4",
     "pypdf>=6",
+    "redis>=5.2",
     "trafilatura>=2.0",
     "uvicorn[standard]>=0.54.0",
 ]

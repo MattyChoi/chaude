@@ -31,6 +31,7 @@ from typing import Annotated, Any, Literal, NotRequired, TypedDict
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
@@ -334,7 +335,11 @@ def after_critic(state: SwarmState) -> str:
 
 
 # -------------------------------------------------------------------- graph
-def build_graph() -> CompiledStateGraph[SwarmState, None, SwarmInput, SwarmState]:
+def build_graph(
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+) -> CompiledStateGraph[SwarmState, None, SwarmInput, SwarmState]:
+    """The swarm graph. With a checkpointer, state is saved after every node under the
+    run's thread_id, and invoke(None, config) resumes a run from its last save."""
     g = StateGraph(SwarmState, input_schema=SwarmInput)
 
     # Add nodes for each role
@@ -351,4 +356,4 @@ def build_graph() -> CompiledStateGraph[SwarmState, None, SwarmInput, SwarmState
     g.add_conditional_edges("review", after_review, ["worker", "synthesizer"])
     g.add_edge("synthesizer", "critic")
     g.add_conditional_edges("critic", after_critic, ["synthesizer", END])
-    return g.compile()
+    return g.compile(checkpointer=checkpointer)

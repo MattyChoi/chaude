@@ -3,12 +3,16 @@
 POST /run   {"task": "..."}            -> {"final": ..., "subtasks": [...], "results": [...]}
 POST /run?stream=true                  -> NDJSON of node updates as they finish
 POST /runs  {"task": "..."}            -> {"run_id": ...}  interactive run in the background
-GET  /runs/{id}?since=N                -> status, todos, open questions, new events, result
+GET  /runs/{id}?since=<stream id>      -> status, todos, open questions, new events, result,
+                                          next_since (pass it back as since)
 POST /runs/{id}/answer                 -> {"question_id", "answer"}: ask_user or an approval
 GET  /metrics, GET /health
 
 Runs started with /run can't ask questions (nobody is waiting to answer): ask_user tells the
 model to assume, and tools that need approval are refused. Use /runs (or run_task.py).
+
+Run state lives in Redis (agents/swarm/runstore.py) and the graph is checkpointed there after
+every node, so a restart resumes runs that were in flight (guide Step 14).
 """
 
 from __future__ import annotations
@@ -18,23 +22,39 @@ import json
 import logging
 import threading
 import time
-from collections.abc import AsyncIterator
+import uuid
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response, StreamingResponse
+from langgraph.checkpoint.redis import RedisSaver
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel
+from redis.lock import Lock
 
 from agents import chat
-from agents.swarm.context import RunContext, get_run, new_run, run_config
+from agents.swarm.context import RunContext, get_run, heartbeat, new_run, run_config
 from agents.swarm.graph import build_graph
 from agents.swarm.metrics import RUN_DUR, RUNS
+from agents.swarm.runstore import HEARTBEAT, REDIS_URL, key, me, r
 from agents.swarm.tools import scheduler
 
 app = FastAPI(title="qwen-swarm")
-graph = build_graph()
 log = logging.getLogger("uvicorn.error")  # shows up in `docker compose logs agents`
+
+# Checkpoints after every node, filed under the run id (run_config's thread_id). default_ttl is
+# in minutes: a day, refreshed whenever a resuming run reads them. _finish deletes a run's
+# checkpoints when it ends; the TTL only cleans up after a process that died in between.
+CHECKPOINT_TTL = {"default_ttl": 24 * 60, "refresh_on_read": True}
+checkpointer = RedisSaver(redis_url=REDIS_URL, ttl=CHECKPOINT_TTL)
+checkpointer.setup()  # creates the search indexes; safe on every start
+graph = build_graph(checkpointer)
+
+GPU_LOCK_TTL = 60  # seconds; renewed by the heartbeat, so it only lapses if this process dies
+
+LEADER_KEY, LEADER_TTL = "scheduler:leader", 30
 
 
 class RunRequest(BaseModel):
@@ -56,24 +76,73 @@ def _summary(out: Any, t0: float) -> dict[str, Any]:
     }
 
 
-def _execute(ctx: RunContext) -> None:
-    """Run the graph to completion in this thread and store the result on the context."""
+def _gpu_lock() -> Lock:
+    # thread_local=False: the heartbeat thread renews a lock the run's thread holds.
+    lock: Lock = r().lock("gpu:slot", timeout=GPU_LOCK_TTL, thread_local=False)
+    return lock
+
+
+@contextmanager
+def run_slot(ctx: RunContext) -> Iterator[None]:
+    """Heartbeat the run and hold the GPU slot for the block. The heartbeat starts before
+    the wait, so a run queued behind another one doesn't read as lost."""
+    lock = _gpu_lock()
+
+    def renew() -> None:
+        if lock.owned():
+            lock.reacquire()  # reset the lock's TTL to GPU_LOCK_TTL
+
+    with heartbeat(ctx, also=renew):
+        try:
+            if lock.locked():
+                ctx.log("phase", text="Waiting for the GPU: another team run is going")
+            lock.acquire(blocking=True)
+            yield
+        finally:
+            if lock.owned():
+                lock.release()
+
+
+def _finish(ctx: RunContext, status: str, result: dict[str, Any]) -> None:
+    """Store the outcome, then delete the run's checkpoints: they only matter while the run
+    can be resumed, and every node's save is kept, so they would otherwise fill Redis (which
+    rejects writes when full). Outcome first: a crash in between leaves a finished run whose
+    checkpoints expire, never a running one with nothing to resume from."""
+    ctx.finish(status, result)
+    try:
+        checkpointer.delete_thread(ctx.run_id)
+    except Exception:  # the run is finished either way; the TTL removes them later
+        log.exception("couldn't delete the checkpoints of run %s", ctx.run_id)
+
+
+def _execute(ctx: RunContext, resume: bool = False) -> dict[str, Any]:
+    """Run the graph to completion in this thread and store the outcome in Redis.
+    resume=True continues from the run's last checkpoint."""
     t0 = time.perf_counter()
     try:
-        out = graph.invoke({"task": ctx.task}, config=run_config(ctx))
-        ctx.result, ctx.status = _summary(out, t0), "done"
+        with run_slot(ctx):
+            out = graph.invoke(None if resume else {"task": ctx.task}, config=run_config(ctx))
+        summary = _summary(out, t0)
+        _finish(ctx, "done", summary)
         RUNS.labels("ok").inc()
+        return summary
     except Exception as e:
-        ctx.result, ctx.status = {"error": str(e)}, "error"
+        _finish(ctx, "error", {"error": str(e)})
         RUNS.labels("error").inc()
+        return {"error": str(e)}
     finally:
-        ctx.finished = time.time()
         RUN_DUR.observe(time.perf_counter() - t0)
+
+
+def _start_exec_thread(ctx: RunContext, resume: bool = False) -> None:
+    threading.Thread(
+        target=_execute, args=(ctx, resume), daemon=True, name=f"run-{ctx.run_id}"
+    ).start()
 
 
 def start_background(task: str, interactive: bool) -> RunContext:
     ctx = new_run(task, interactive=interactive)
-    threading.Thread(target=_execute, args=(ctx,), daemon=True, name=f"run-{ctx.run_id}").start()
+    _start_exec_thread(ctx)
     return ctx
 
 
@@ -88,45 +157,106 @@ def _fire_scheduled(task: str) -> None:
 chat.install(app, lambda task: start_background(task, interactive=True))
 
 
+# ------------------------------------------------------------- startup jobs
+def resume_lost_runs() -> list[str]:
+    """Resume every run that says running but has no heartbeat. A run is claimed with a
+    SET NX on its alive key first, so two processes never resume the same run."""
+    resumed = []
+    for run_key in r().scan_iter(match="run:*", _type="HASH"):
+        if run_key.count(":") != 1:  # run:<id>:pending is a hash too
+            continue
+        run_id = run_key.split(":", 1)[1]
+        if r().hget(run_key, "status") != "running":
+            continue
+        ctx = get_run(run_id)
+        if ctx is None or not ctx.claim():
+            continue  # gone, still alive, or another process claimed it first
+        # A question the dead worker was waiting on can't be answered any more; the worker
+        # node runs again on resume and asks afresh.
+        r().delete(key(run_id, "pending"))
+        ctx.log("phase", text="Resuming after a restart")
+        log.info("resuming run %s", run_id)
+        _start_exec_thread(ctx, resume=True)
+        resumed.append(run_id)
+    return resumed
+
+
+def lead_scheduler(stop: threading.Event | None = None) -> None:
+    """Only one process runs the scheduler: whoever holds scheduler:leader. The others check
+    every 10 s and take over if the leader stops renewing the key."""
+    ident, leading = f"{me()}:{uuid.uuid4().hex[:6]}", False
+    while not (stop and stop.is_set()):
+        if r().set(LEADER_KEY, ident, nx=True, ex=LEADER_TTL) or r().get(LEADER_KEY) == ident:
+            r().expire(LEADER_KEY, LEADER_TTL)
+            if not leading:
+                scheduler.start(_fire_scheduled)
+                leading = True
+                log.info("this process runs the scheduler")
+            else:
+                scheduler.sync()  # pick up schedules other processes wrote to the file
+        if stop:
+            stop.wait(10)
+        else:
+            time.sleep(10)
+
+
+def watch_lost_runs(stop: threading.Event | None = None, every: float = HEARTBEAT / 3) -> None:
+    """Look for lost runs every few seconds, not only at startup: right after a restart the
+    dead process's alive keys still have up to HEARTBEAT seconds to live, so its runs only
+    read as lost a little later. A crash of another process is caught the same way."""
+    while not (stop and stop.is_set()):
+        try:
+            resume_lost_runs()
+        except Exception:  # Redis briefly unreachable: try again next round
+            log.exception("lost-run scan failed")
+        if stop:
+            stop.wait(every)
+        else:
+            time.sleep(every)
+
+
 @app.on_event("startup")
-def _start_scheduler() -> None:
-    scheduler.start(_fire_scheduled)
+def _startup() -> None:
+    threading.Thread(target=watch_lost_runs, daemon=True, name="lost-run-watch").start()
+    threading.Thread(target=lead_scheduler, daemon=True, name="scheduler-leader").start()
 
 
+# ------------------------------------------------------------------ routes
 @app.post("/run", response_model=None)
 async def run(req: RunRequest, stream: bool = False) -> dict[str, object] | Response:
-    t0 = time.perf_counter()
     ctx = new_run(req.task)
     if not stream:
-        try:
-            out = await asyncio.to_thread(lambda: graph.invoke({"task": req.task}, run_config(ctx)))
-            RUNS.labels("ok").inc()
-            return _summary(out, t0)
-        except Exception as e:
-            RUNS.labels("error").inc()
-            return Response(
-                json.dumps({"error": str(e)}), status_code=500, media_type="application/json"
-            )
-        finally:
-            ctx.finished = time.time()
-            RUN_DUR.observe(time.perf_counter() - t0)
+        out = await asyncio.to_thread(_execute, ctx)
+        if "error" in out:
+            return Response(json.dumps(out), status_code=500, media_type="application/json")
+        return out
 
     async def events() -> AsyncIterator[str]:
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         loop = asyncio.get_running_loop()
 
         def produce() -> None:
+            t0 = time.perf_counter()
+            final: dict[str, Any] = {}
             try:
-                for update in graph.stream(
-                    {"task": req.task}, run_config(ctx), stream_mode="updates"
-                ):
-                    loop.call_soon_threadsafe(queue.put_nowait, update)
+                # run_slot's heartbeat matters here too: without it a restart would find this
+                # run "running" with no heartbeat and resume a second copy.
+                with run_slot(ctx):
+                    updates: Iterator[dict[str, Any]] = graph.stream(
+                        {"task": req.task}, run_config(ctx), stream_mode="updates"
+                    )
+                    for update in updates:
+                        for node in update.values():
+                            if isinstance(node, dict):
+                                final.update(node)
+                        loop.call_soon_threadsafe(queue.put_nowait, update)
+                _finish(ctx, "done", _summary(final, t0))
                 RUNS.labels("ok").inc()
             except Exception as e:
+                _finish(ctx, "error", {"error": str(e)})
                 RUNS.labels("error").inc()
                 loop.call_soon_threadsafe(queue.put_nowait, {"error": str(e)})
             finally:
-                ctx.finished = time.time()
                 RUN_DUR.observe(time.perf_counter() - t0)
                 loop.call_soon_threadsafe(queue.put_nowait, None)
 
@@ -143,28 +273,26 @@ async def create_run(req: RunRequest) -> dict[str, str]:
 
 
 @app.get("/runs/{run_id}")
-async def run_status(run_id: str, since: int = 0) -> dict[str, Any]:
+def run_status(run_id: str, since: str = "0-0") -> dict[str, Any]:
     ctx = get_run(run_id)
     if not ctx:
         raise HTTPException(404, "unknown or expired run")
-    with ctx.lock:
-        questions = [{"id": q.id, "kind": q.kind, "text": q.text} for q in ctx.pending.values()]
-        events = ctx.events[since:]
-        todos = list(ctx.todos)
+    events, next_since = ctx.events_since(since)
+    questions = [{"id": q.id, "kind": q.kind, "text": q.text} for q in ctx.pending.values()]
     return {
         "run_id": run_id,
         "status": ctx.status,
         "task": ctx.task,
-        "todos": todos,
+        "todos": ctx.todos,
         "questions": questions,
         "events": events,
-        "next_since": since + len(events),
+        "next_since": next_since,
         "result": ctx.result,
     }
 
 
 @app.post("/runs/{run_id}/answer")
-async def answer(run_id: str, a: Answer) -> dict[str, bool]:
+def answer(run_id: str, a: Answer) -> dict[str, bool]:
     ctx = get_run(run_id)
     if not ctx or not ctx.answer(a.question_id, a.answer):
         raise HTTPException(404, "no such open question")
@@ -177,5 +305,5 @@ async def metrics() -> Response:
 
 
 @app.get("/health")
-async def health() -> dict[str, bool]:
-    return {"ok": True}
+def health() -> dict[str, bool]:
+    return {"ok": bool(r().ping())}
