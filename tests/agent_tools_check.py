@@ -1,4 +1,4 @@
-"""Offline checks for the Step 12 agent tools. No GPU, no internet.
+"""Offline checks for the agent tools. No GPU, no internet.
 
 Run directly (`uv run python tests/agent_tools_check.py`) or through pytest
 (tests/test_agent_tools.py runs this file in a subprocess, so its environment variables

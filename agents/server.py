@@ -12,7 +12,7 @@ Runs started with /run can't ask questions (nobody is waiting to answer): ask_us
 model to assume, and tools that need approval are refused. Use /runs (or run_task.py).
 
 Run state lives in Redis (agents/toolkit/runstore.py) and the graph is checkpointed there after
-every node, so a restart resumes runs that were in flight (guide Step 14). Runs from /run
+every node, so a restart resumes runs that were in flight. Runs from /run
 aren't resumed: their result only goes back over that request, which a restart has cut.
 """
 

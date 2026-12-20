@@ -1,4 +1,4 @@
-"""Checks for run state in Redis (guide Step 14): shared state, questions across processes,
+"""Checks for run state in Redis: shared state, questions across processes,
 atomic counters, lost runs, checkpoint resume, the GPU slot and the scheduler leader.
 
 Needs Redis 8.12 (docker-compose.yml's version) at REDIS_URL. tests/test_redis.py runs this

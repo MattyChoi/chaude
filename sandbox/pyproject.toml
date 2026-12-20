@@ -1,7 +1,7 @@
 [project]
 name = "sandbox"
 version = "0.1.0"
-description = "Isolated code-execution service for the agent swarm (Step 12)"
+description = "Isolated code-execution service for the agent swarm"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",
