@@ -174,12 +174,13 @@ def main():
                 "MAX_REVISIONS": "2",
             }
         )
-        from agents.swarm.graph import build_graph
+        from agents.toolkit.factory import build_swarm, get_swarm
 
         for backend in ("openai", "ollama"):
             os.environ["LLM_BACKEND"] = backend
             (Path(WS) / "demo/hello.py").unlink(missing_ok=True)
-            out = build_graph().invoke({"task": "Explain speculative decoding"})
+            graph = build_swarm(get_swarm("research"))
+            out = graph.invoke({"task": "Explain speculative decoding"})
             roles = sorted(r["role"] for r in out["results"])
             assert roles == ["analyst", "coder", "researcher"], roles
             analyst = next(r for r in out["results"] if r["role"] == "analyst")

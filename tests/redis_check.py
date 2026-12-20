@@ -1,4 +1,4 @@
-"""Checks for run state in Redis (guide Step 14): shared state, questions across processes,
+"""Checks for run state in Redis: shared state, questions across processes,
 atomic counters, lost runs, checkpoint resume, the GPU slot and the scheduler leader.
 
 Needs Redis 8.12 (docker-compose.yml's version) at REDIS_URL. tests/test_redis.py runs this
@@ -39,15 +39,15 @@ sys.path.insert(0, str(ROOT))
 
 from langchain_core.messages import AIMessage  # noqa: E402
 
-from agents.swarm import context  # noqa: E402
-from agents.swarm.runstore import HEARTBEAT, key, r  # noqa: E402
-from agents.swarm.tasks import CRITIC, PLANNER, REVIEW, SYNTH  # noqa: E402
+from agents.swarms.research.prompts import CRITIC, PLANNER, REVIEW, SYNTH  # noqa: E402
+from agents.toolkit import context  # noqa: E402
+from agents.toolkit.runstore import HEARTBEAT, key, r  # noqa: E402
 
 if os.environ.get("REDIS_FLUSH_OK") == "1":
     r().flushdb()  # a throwaway test Redis: start clean
 
 import agents.server as server  # noqa: E402  (after the flush: it creates checkpoint indexes)
-import agents.swarm.graph as graph  # noqa: E402
+import agents.toolkit.patterns.team as graph  # noqa: E402
 
 
 class Scripted:
@@ -211,7 +211,7 @@ def main() -> None:
     calls: list[str] = []
     crash = {"B": True}
 
-    def flaky_worker(role, instruction, task, run_id, depth=0, context=""):
+    def flaky_worker(role, instruction, task, run_id, depth=0, context="", swarm=""):
         calls.append(instruction)
         if crash.get(instruction):
             raise RuntimeError("process died mid-worker")
@@ -220,7 +220,7 @@ def main() -> None:
     graph.run_worker = flaky_worker
     run = context.new_run("crashy task")
     try:
-        server.graph.invoke({"task": run.task}, context.run_config(run))
+        server.graph_for("research").invoke({"task": run.task}, context.run_config(run))
         raise AssertionError("the first attempt should crash")
     except RuntimeError:
         pass
@@ -247,7 +247,7 @@ def main() -> None:
     crash["B"] = True
     late = context.new_run("crash again")
     with contextlib.suppress(RuntimeError):
-        server.graph.invoke({"task": late.task}, context.run_config(late))
+        server.graph_for("research").invoke({"task": late.task}, context.run_config(late))
     crash["B"] = False
     r().set(key(late.run_id, "alive"), "dead-process", px=600)  # expires during the watch
     stop = threading.Event()
@@ -306,7 +306,7 @@ def main() -> None:
         def stream(self, inp, config=None, stream_mode=None):
             yield self.invoke(inp, config)
 
-    server.graph = SlowGraph()
+    server.GRAPHS["research"] = SlowGraph()
     first, second = context.new_run("one"), context.new_run("two")
     t1 = threading.Thread(target=server._execute, args=(first,))
     t1.start()
@@ -335,7 +335,7 @@ def main() -> None:
                 time.sleep(0.05)
                 yield {"final": f"step {i}", "subtasks": [], "results": []}
 
-    server.graph = StepGraph()
+    server.GRAPHS["research"] = StepGraph()
     context.HEARTBEAT = 0.3  # beat every 0.1 s
     try:
         victim = context.new_run("long")
@@ -385,7 +385,7 @@ def main() -> None:
         def stream(self, inp, config=None, stream_mode=None):
             yield {"final": "quick", "subtasks": [], "results": []}
 
-    server.graph = Quick()
+    server.GRAPHS["research"] = Quick()
     before = set(r().scan_iter(match="run:*", _type="HASH"))
     sync_reply = TestClient(server.app).post("/run", json={"task": "sync call"}).json()
     assert sync_reply["final"] == "quick", sync_reply
@@ -408,7 +408,7 @@ def main() -> None:
     # its own copy of schedules.json and drop the other's.
     adder = (
         "import sys, time\n"
-        "from agents.swarm.tools import scheduler\n"
+        "from agents.toolkit.tools import scheduler\n"
         "who, start = sys.argv[1], float(sys.argv[2])\n"
         "time.sleep(max(0.0, start - time.time()))\n"
         "for i in range(8):\n"

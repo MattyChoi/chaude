@@ -32,7 +32,7 @@ from typing import Any
 from langchain_core.runnables import RunnableConfig
 from redis.client import Pipeline
 
-from agents.swarm.runstore import (
+from agents.toolkit.runstore import (
     EVENTS_MAX,
     HEARTBEAT,
     KEEP_FINISHED,
@@ -87,6 +87,12 @@ class RunContext:
         """Whether a restart may resume this run: false for POST /run, whose result only
         goes back over that request. Records from before the field existed: resumable."""
         return self._field("resumable") != "0"
+
+    @property
+    def swarm(self) -> str:
+        """The swarm that runs this one, by name. "" for runs stored before runs had a
+        swarm; the runtime treats that as the default swarm."""
+        return self._field("swarm") or ""
 
     @property
     def task(self) -> str:
@@ -369,7 +375,9 @@ def heartbeat(ctx: RunContext, also: Callable[[], None] | None = None) -> Iterat
         stop.set()
 
 
-def new_run(task: str = "", interactive: bool = False, resumable: bool = True) -> RunContext:
+def new_run(
+    task: str = "", interactive: bool = False, resumable: bool = True, swarm: str = ""
+) -> RunContext:
     ctx = RunContext(run_id=uuid.uuid4().hex[:12], interactive=interactive)
     p = r().pipeline()
     p.hset(
@@ -379,6 +387,7 @@ def new_run(task: str = "", interactive: bool = False, resumable: bool = True) -
             "status": "running",
             "interactive": int(interactive),
             "resumable": int(resumable),
+            "swarm": swarm,  # which swarm's graph runs it; "" = the default swarm
             "started": time.time(),
         },
     )

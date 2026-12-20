@@ -1,4 +1,4 @@
-"""Offline checks for the Step 12 agent tools. No GPU, no internet.
+"""Offline checks for the agent tools. No GPU, no internet.
 
 Run directly (`uv run python tests/agent_tools_check.py`) or through pytest
 (tests/test_agent_tools.py runs this file in a subprocess, so its environment variables
@@ -182,11 +182,11 @@ def main() -> None:
         from langchain_core.runnables import RunnableConfig
         from langchain_core.tools import BaseTool
 
-        from agents.swarm import compaction, context
-        from agents.swarm.context import RunContext, new_run, worker_state
-        from agents.swarm.tools import base as tools
-        from agents.swarm.tools import scheduler, web
-        from agents.swarm.tools.registry import REGISTRY, starting_tools
+        from agents.toolkit import compaction, context
+        from agents.toolkit.context import RunContext, new_run, worker_state
+        from agents.toolkit.tools import base as tools
+        from agents.toolkit.tools import scheduler, web
+        from agents.toolkit.tools.registry import REGISTRY, starting_tools
 
         def cfg_for(ctx: RunContext, **worker: Any) -> RunnableConfig:
             return {
@@ -347,8 +347,8 @@ def main() -> None:
         print("ok  approvals: only listed tools need one; refused when nobody can answer")
 
         # ---------------------------------------------------------- scheduling
-        fired: list[str] = []
-        scheduler.start(fired.append)
+        fired: list[tuple[str, str]] = []
+        scheduler.start(lambda task, swarm: fired.append((task, swarm)))
         out = REGISTRY["schedule_task"].invoke(
             {"name": "daily", "cron": "0 8 * * 1-5", "task": "Summarize Jira"}, config=cfg
         )
@@ -369,7 +369,7 @@ def main() -> None:
         assert scheduler.jobs() == ["daily"]
         assert (STATE / "schedules.json").exists()
         scheduler.fire_now("daily")  # what a firing does
-        assert fired == ["Summarize Jira"]
+        assert fired == [("Summarize Jira", "")]  # created outside a swarm run: default
         REGISTRY["cancel_schedule"].invoke({"name": "daily"})
         assert scheduler.jobs() == []
         assert "no schedules" in REGISTRY["list_schedules"].invoke({})
@@ -396,12 +396,19 @@ def main() -> None:
         assert "delegate" not in starting_tools(
             "coder", depth=1
         ) and "run_python" in starting_tools("coder")
-        import agents.swarm.graph as graph
+        import agents.toolkit.patterns.team as graph
+        from agents.toolkit.loop import run_tool_loop
 
         calls: list[tuple[str, int]] = []
 
         def fake_run_worker(
-            role: str, instruction: str, task: str, run_id: str, depth: int = 0
+            role: str,
+            instruction: str,
+            task: str,
+            run_id: str,
+            depth: int = 0,
+            context: str = "",
+            swarm: str = "",
         ) -> str:
             calls.append((role, depth))
             return "helper done"
@@ -467,7 +474,7 @@ def main() -> None:
         lctx = new_run("t")
         lcfg = cfg_for(lctx, active=starting_tools("analyst"))
         loop_msgs: list[BaseMessage] = [SystemMessage("s"), HumanMessage("look at chart.png")]
-        out = graph._run_tool_loop(cast(BaseChatModel, model), loop_msgs, "worker:analyst", lcfg)
+        out = run_tool_loop(cast(BaseChatModel, model), loop_msgs, "worker:analyst", lcfg)
         assert out == "It is a chart."
         assert "not enabled" in loop_msgs[3].content  # browser_open wasn't loaded
         assert len(model.bound) == 2 and "view_image" in model.bound[1]  # re-bound after load_tools
@@ -503,7 +510,7 @@ def main() -> None:
                 out = self.invoke(inp, config)  # "values" from _execute, "updates" from /run
                 yield out if stream_mode == "values" else {"critic": {"final": out["final"]}}
 
-        server.graph = cast(Any, AskingGraph())
+        server.GRAPHS["research"] = cast(Any, AskingGraph())
         tc = TestClient(server.app)
 
         # The async endpoints must make their Redis calls off the event loop (to_thread).
@@ -567,7 +574,7 @@ def main() -> None:
             ) -> Iterator[dict[str, Any]]:
                 raise RuntimeError("boom")
 
-        server.graph = cast(Any, FailingGraph())
+        server.GRAPHS["research"] = cast(Any, FailingGraph())
         failed = tc.post("/run", json={"task": "x"})
         assert failed.status_code == 500 and failed.json() == {"error": "boom"}, failed.text
         lines = [

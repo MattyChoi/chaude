@@ -8,7 +8,7 @@ import httpx
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
-from agents.swarm.context import ctx_from
+from agents.toolkit.context import ctx_from
 
 SANDBOX_URL = os.environ.get("SANDBOX_URL", "").rstrip("/")
 

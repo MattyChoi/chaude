@@ -23,7 +23,7 @@ from typing import Any
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool
 
-from agents.swarm.context import ctx_from
+from agents.toolkit.context import ctx_from
 
 MCP_CONFIG = Path(os.environ.get("MCP_CONFIG", "/config/mcp.json"))
 log = logging.getLogger("swarm.mcp")

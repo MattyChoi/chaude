@@ -13,7 +13,7 @@ import httpx
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
-from agents.swarm.context import ctx_from, worker_state
+from agents.toolkit.context import ctx_from, worker_state
 
 BROWSER_URL = os.environ.get("BROWSER_URL", "").rstrip("/")
 

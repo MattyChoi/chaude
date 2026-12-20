@@ -22,7 +22,7 @@ from pathlib import Path
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
-from agents.swarm.context import ctx_from
+from agents.toolkit.context import ctx_from
 
 _REPO = Path(__file__).resolve().parents[3]
 WORKSPACE = Path(os.environ.get("WORKSPACE_DIR", _REPO / "workspace")).resolve()
