@@ -7,10 +7,11 @@ from contextlib import contextmanager
 from langchain_core.messages import BaseMessage
 from prometheus_client import Counter, Gauge, Histogram
 
-RUNS = Counter("agent_runs_total", "Swarm runs", ["status"])
+RUNS = Counter("agent_runs_total", "Swarm runs", ["swarm", "status"])
 RUN_DUR = Histogram(
     "agent_run_duration_seconds",
     "Swarm run latency",
+    ["swarm"],
     buckets=(5, 10, 20, 30, 60, 90, 120, 180, 300, 600, 1200),
 )
 NODE_DUR = Histogram(

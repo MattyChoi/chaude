@@ -26,7 +26,7 @@ from apscheduler.triggers.cron import CronTrigger  # type: ignore[import-untyped
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
-from agents.toolkit.context import ctx_from
+from agents.toolkit.context import ctx_from, worker_state
 from agents.toolkit.runstore import r
 from agents.toolkit.tools.base import STATE_DIR
 
@@ -79,7 +79,7 @@ def _sync() -> None:
         sched.add_job(
             _state["fire"],
             CronTrigger.from_crontab(s["cron"], timezone=TZ),
-            args=[s["task"]],
+            args=[s["task"], s.get("swarm", "")],  # "": the default swarm
             id=name,
             replace_existing=True,
             max_instances=1,
@@ -87,7 +87,8 @@ def _sync() -> None:
         )
 
 
-def start(fire: Callable[[str], None]) -> None:
+def start(fire: Callable[[str, str], None]) -> None:
+    """fire(task, swarm) starts a run; swarm is "" for the default swarm."""
     sched = BackgroundScheduler(timezone=TZ)
     sched.start()
     _state.update(scheduler=sched, fire=fire)
@@ -117,7 +118,8 @@ def jobs() -> list[str]:
 
 def fire_now(name: str) -> None:
     """Run a schedule's job immediately (used by tests)."""
-    _state["scheduler"].get_job(name).func(_load()[name]["task"])
+    s = _load()[name]
+    _state["scheduler"].get_job(name).func(s["task"], s.get("swarm", ""))
 
 
 @tool
@@ -136,7 +138,9 @@ def schedule_task(name: str, cron: str, task: str, config: RunnableConfig) -> st
     with _changing_file():
         data = _load()
         _check_limit(data, name)  # another schedule may have been added while we waited
-        data[name] = {"cron": cron, "task": task}
+        # The schedule fires in the swarm that created it ("" outside a swarm run).
+        swarm = str(worker_state(config).get("swarm") or "")
+        data[name] = {"cron": cron, "task": task, "swarm": swarm}
         _save(data)
         _sync()
     return f"scheduled '{name}' ({cron}, {TZ})"

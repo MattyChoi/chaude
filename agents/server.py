@@ -1,11 +1,12 @@
 """HTTP front for the swarm + Prometheus /metrics.
 
-POST /run   {"task": "..."}            -> {"final": ..., "subtasks": [...], "results": [...]}
+POST /run   {"task": "...", "swarm"?}  -> {"final": ..., "subtasks": [...], "results": [...]}
 POST /run?stream=true                  -> NDJSON of node updates as they finish
-POST /runs  {"task": "..."}            -> {"run_id": ...}  interactive run in the background
+POST /runs  {"task": "...", "swarm"?}  -> {"run_id": ...}  interactive run in the background
 GET  /runs/{id}?since=<stream id>      -> status, todos, open questions, new events, result,
                                           next_since (pass it back as since)
 POST /runs/{id}/answer                 -> {"question_id", "answer"}: ask_user or an approval
+GET  /swarms                           -> the registered swarms: name, description, roles
 GET  /metrics, GET /health
 
 Runs started with /run can't ask questions (nobody is waiting to answer): ask_user tells the
@@ -35,24 +36,24 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel
 from redis.lock import Lock
 
+import agents.swarms  # noqa: F401  (registers every built-in swarm with the factory)
 from agents import chat
 from agents.toolkit.context import RunContext, get_run, heartbeat, new_run, run_config
-from agents.toolkit.factory import build_swarm, get_swarm
+from agents.toolkit.factory import DEFAULT_SWARM, SWARMS, Graph, build_swarm, get_swarm
 from agents.toolkit.metrics import RUN_DUR, RUNS
-from agents.toolkit.patterns.team import SwarmInput
 from agents.toolkit.runstore import HEARTBEAT, REDIS_URL, me, r
 from agents.toolkit.tools import scheduler
 
 app = FastAPI(title="qwen-swarm")
 log = logging.getLogger("uvicorn.error")  # shows up in `docker compose logs agents`
 
-# Checkpoints after every node, filed under the run id (run_config's thread_id). default_ttl is
-# in minutes: a day, refreshed whenever a resuming run reads them. _finish deletes a run's
-# checkpoints when it ends; the TTL only cleans up after a process that died in between.
 CHECKPOINT_TTL = {"default_ttl": 24 * 60, "refresh_on_read": True}
 checkpointer = RedisSaver(redis_url=REDIS_URL, ttl=CHECKPOINT_TTL)
-checkpointer.setup()  # creates the search indexes; safe on every start
-graph = build_swarm(get_swarm("research"), checkpointer)
+checkpointer.setup()
+
+GRAPHS: dict[str, Graph] = {n: build_swarm(s, checkpointer) for n, s in SWARMS.items()}
+_graphs_lock = threading.Lock()
+
 
 ORPHANED = (
     "The agents service restarted before this run finished. Runs started with POST /run "
@@ -66,8 +67,25 @@ _executing: set[str] = set()
 LEADER_KEY, LEADER_TTL = "scheduler:leader", 30
 
 
+def _known_swarm(name: str) -> str:
+    if name not in SWARMS:
+        known = ", ".join(sorted(SWARMS))
+        raise HTTPException(400, f"unknown swarm {name!r}; available: {known}")
+    return name
+
+
+def graph_for(swarm: str) -> Graph:
+    """The compiled graph of a swarm, by name ("" means the default swarm)."""
+    name = swarm or DEFAULT_SWARM
+    with _graphs_lock:
+        if name not in GRAPHS:
+            GRAPHS[name] = build_swarm(get_swarm(name), checkpointer)
+        return GRAPHS[name]
+
+
 class RunRequest(BaseModel):
     task: str
+    swarm: str = DEFAULT_SWARM  # a registered swarm's name; see GET /swarms
 
 
 class Answer(BaseModel):
@@ -103,14 +121,19 @@ def _executing_here(run_id: str) -> Iterator[None]:
 @contextmanager
 def run_slot(ctx: RunContext) -> Iterator[None]:
     """Mark the run as executing here, heartbeat it and hold the GPU slot for the block. The
-    heartbeat starts before the wait, so a run queued behind another one doesn't read as lost."""
-    lock = _gpu_lock()
+    heartbeat starts before the wait, so a run queued behind another one doesn't read as lost.
+    A swarm whose spec sets uses_gpu_slot=False skips the slot and never waits."""
+    spec = get_swarm(ctx.swarm or DEFAULT_SWARM)
+    lock = _gpu_lock() if spec.uses_gpu_slot else None
 
     def renew() -> None:
-        if lock.owned():
+        if lock is not None and lock.owned():
             lock.reacquire()  # reset the lock's TTL to GPU_LOCK_TTL
 
     with _executing_here(ctx.run_id), heartbeat(ctx, also=renew):
+        if lock is None:
+            yield
+            return
         try:
             if lock.locked():
                 ctx.log("phase", text="Waiting for the GPU: another team run is going")
@@ -139,6 +162,7 @@ def _execute(ctx: RunContext, resume: bool = False) -> dict[str, Any]:
     """Run the graph to completion in this thread and store the outcome in Redis.
     resume=True continues from the run's last checkpoint."""
     t0 = time.perf_counter()
+    swarm = ctx.swarm or DEFAULT_SWARM
     try:
         out: Any = {}
         with run_slot(ctx):
@@ -148,19 +172,19 @@ def _execute(ctx: RunContext, resume: bool = False) -> dict[str, Any]:
             # process died while it waited for the GPU, say) has none: start the task over.
             config = run_config(ctx)
             from_checkpoint = resume and checkpointer.get_tuple(config) is not None
-            inp: SwarmInput | None = None if from_checkpoint else {"task": ctx.task}
-            for state in graph.stream(inp, config=config, stream_mode="values"):
+            inp: dict[str, Any] | None = None if from_checkpoint else {"task": ctx.task}
+            for state in graph_for(swarm).stream(inp, config=config, stream_mode="values"):
                 out = state
                 ctx.check_owned()
         summary = _summary(out, t0)
         outcome = _finish(ctx, "done", summary)
-        RUNS.labels("ok" if outcome == "done" else outcome).inc()
+        RUNS.labels(swarm, "ok" if outcome == "done" else outcome).inc()
         return summary
     except Exception as e:
-        RUNS.labels(_finish(ctx, "error", {"error": str(e)})).inc()
+        RUNS.labels(swarm, _finish(ctx, "error", {"error": str(e)})).inc()
         return {"error": str(e)}
     finally:
-        RUN_DUR.observe(time.perf_counter() - t0)
+        RUN_DUR.labels(swarm).observe(time.perf_counter() - t0)
 
 
 def _start_exec_thread(ctx: RunContext, resume: bool = False) -> None:
@@ -169,16 +193,16 @@ def _start_exec_thread(ctx: RunContext, resume: bool = False) -> None:
     ).start()
 
 
-def start_background(task: str, interactive: bool) -> RunContext:
-    ctx = new_run(task, interactive=interactive)
+def start_background(task: str, interactive: bool, swarm: str = DEFAULT_SWARM) -> RunContext:
+    ctx = new_run(task, interactive=interactive, swarm=swarm)
     _start_exec_thread(ctx)
     return ctx
 
 
-def _fire_scheduled(task: str) -> None:
+def _fire_scheduled(task: str, swarm: str = "") -> None:
     # Scheduled runs are unattended: nobody can answer questions or approve tools.
-    ctx = start_background(task, interactive=False)
-    log.info("scheduled run %s started: %s", ctx.run_id, task[:120])
+    ctx = start_background(task, interactive=False, swarm=swarm or DEFAULT_SWARM)
+    log.info("scheduled run %s (%s) started: %s", ctx.run_id, ctx.swarm, task[:120])
 
 
 # OpenAI-compatible /v1 for chat UIs: <alias>-auto routes each message, <alias>-swarm always
@@ -281,7 +305,8 @@ def _startup() -> None:
 @app.post("/run", response_model=None)
 async def run(req: RunRequest, stream: bool = False) -> dict[str, object] | Response:
     # Not resumable: the result only goes back over this request.
-    ctx = await asyncio.to_thread(new_run, req.task, resumable=False)
+    swarm = _known_swarm(req.swarm)
+    ctx = await asyncio.to_thread(new_run, req.task, resumable=False, swarm=swarm)
     if not stream:
         out = await asyncio.to_thread(_execute, ctx)
         if "error" in out:
@@ -299,7 +324,7 @@ async def run(req: RunRequest, stream: bool = False) -> dict[str, object] | Resp
                 # run_slot's heartbeat matters here too: without it a restart would find this
                 # run "running" with no heartbeat and resume a second copy.
                 with run_slot(ctx):
-                    updates: Iterator[dict[str, Any]] = graph.stream(
+                    updates: Iterator[dict[str, Any]] = graph_for(swarm).stream(
                         {"task": req.task}, run_config(ctx), stream_mode="updates"
                     )
                     for update in updates:
@@ -309,12 +334,12 @@ async def run(req: RunRequest, stream: bool = False) -> dict[str, object] | Resp
                                 final.update(node)
                         loop.call_soon_threadsafe(queue.put_nowait, update)
                 outcome = _finish(ctx, "done", _summary(final, t0))
-                RUNS.labels("ok" if outcome == "done" else outcome).inc()
+                RUNS.labels(swarm, "ok" if outcome == "done" else outcome).inc()
             except Exception as e:
-                RUNS.labels(_finish(ctx, "error", {"error": str(e)})).inc()
+                RUNS.labels(swarm, _finish(ctx, "error", {"error": str(e)})).inc()
                 loop.call_soon_threadsafe(queue.put_nowait, {"error": str(e)})
             finally:
-                RUN_DUR.observe(time.perf_counter() - t0)
+                RUN_DUR.labels(swarm).observe(time.perf_counter() - t0)
                 loop.call_soon_threadsafe(queue.put_nowait, None)
 
         loop.run_in_executor(None, produce)
@@ -326,7 +351,8 @@ async def run(req: RunRequest, stream: bool = False) -> dict[str, object] | Resp
 
 @app.post("/runs")
 async def create_run(req: RunRequest) -> dict[str, str]:
-    ctx = await asyncio.to_thread(start_background, req.task, interactive=True)
+    swarm = _known_swarm(req.swarm)
+    ctx = await asyncio.to_thread(start_background, req.task, interactive=True, swarm=swarm)
     return {"run_id": ctx.run_id}
 
 
@@ -339,6 +365,7 @@ def run_status(run_id: str, since: str = "0-0") -> dict[str, Any]:
     questions = [{"id": q.id, "kind": q.kind, "text": q.text} for q in ctx.pending.values()]
     return {
         "run_id": run_id,
+        "swarm": ctx.swarm or DEFAULT_SWARM,
         "status": ctx.status,
         "task": ctx.task,
         "todos": ctx.todos,
@@ -355,6 +382,20 @@ def answer(run_id: str, a: Answer) -> dict[str, bool]:
     if not ctx or not ctx.answer(a.question_id, a.answer):
         raise HTTPException(404, "no such open question")
     return {"ok": True}
+
+
+@app.get("/swarms")
+def swarms() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": s.name,
+            "description": s.description,
+            "pattern": s.pattern,
+            "roles": list(s.roles),
+            "default": s.name == DEFAULT_SWARM,
+        }
+        for s in sorted(SWARMS.values(), key=lambda s: s.name)
+    ]
 
 
 @app.get("/metrics")

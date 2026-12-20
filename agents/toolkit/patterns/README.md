@@ -157,5 +157,19 @@ Run state lives in Redis, so tests need one: `make test` starts a throwaway `red
 
 ## 6. Reach it from the server
 
-For now `agents/server.py` only runs the `research` swarm. Starting other registered swarms
-through `POST /runs` and the chat is not wired up yet.
+Every registered swarm is served with no further code. The server compiles one graph per swarm
+at startup (a broken spec stops it there), and each run stores its swarm's name, so resume
+after a restart and `GET /runs/{id}` use the same swarm.
+
+```bash
+curl localhost:8200/swarms                                    # name, description, pattern, roles
+curl -X POST localhost:8200/runs -H 'content-type: application/json' \
+     -d '{"task": "add buy milk to my list", "swarm": "notes"}'
+```
+
+`"swarm"` defaults to `research`; an unknown name gets a 400 listing the available ones.
+Schedules created inside a run fire in that run's swarm. Run metrics (`agent_runs_total`,
+`agent_run_duration_seconds`) carry a `swarm` label. The chat front only uses `research` for now.
+
+A swarm with short turns, such as a chat bot, should set `uses_gpu_slot=False` in its spec: it
+then never queues behind a long team run that holds the GPU slot.

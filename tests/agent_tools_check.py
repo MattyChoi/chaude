@@ -347,8 +347,8 @@ def main() -> None:
         print("ok  approvals: only listed tools need one; refused when nobody can answer")
 
         # ---------------------------------------------------------- scheduling
-        fired: list[str] = []
-        scheduler.start(fired.append)
+        fired: list[tuple[str, str]] = []
+        scheduler.start(lambda task, swarm: fired.append((task, swarm)))
         out = REGISTRY["schedule_task"].invoke(
             {"name": "daily", "cron": "0 8 * * 1-5", "task": "Summarize Jira"}, config=cfg
         )
@@ -369,7 +369,7 @@ def main() -> None:
         assert scheduler.jobs() == ["daily"]
         assert (STATE / "schedules.json").exists()
         scheduler.fire_now("daily")  # what a firing does
-        assert fired == ["Summarize Jira"]
+        assert fired == [("Summarize Jira", "")]  # created outside a swarm run: default
         REGISTRY["cancel_schedule"].invoke({"name": "daily"})
         assert scheduler.jobs() == []
         assert "no schedules" in REGISTRY["list_schedules"].invoke({})
@@ -510,7 +510,7 @@ def main() -> None:
                 out = self.invoke(inp, config)  # "values" from _execute, "updates" from /run
                 yield out if stream_mode == "values" else {"critic": {"final": out["final"]}}
 
-        server.graph = cast(Any, AskingGraph())
+        server.GRAPHS["research"] = cast(Any, AskingGraph())
         tc = TestClient(server.app)
 
         # The async endpoints must make their Redis calls off the event loop (to_thread).
@@ -574,7 +574,7 @@ def main() -> None:
             ) -> Iterator[dict[str, Any]]:
                 raise RuntimeError("boom")
 
-        server.graph = cast(Any, FailingGraph())
+        server.GRAPHS["research"] = cast(Any, FailingGraph())
         failed = tc.post("/run", json={"task": "x"})
         assert failed.status_code == 500 and failed.json() == {"error": "boom"}, failed.text
         lines = [

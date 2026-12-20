@@ -52,6 +52,7 @@ class SwarmSpec:
     max_revisions: int = MAX_REVISIONS
     max_tool_steps: int = MAX_TOOL_STEPS
     max_delegations: int = MAX_DELEGATIONS
+    uses_gpu_slot: bool = True
 
     @property
     def fallback_role(self) -> str:

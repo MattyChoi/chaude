@@ -220,7 +220,7 @@ def main() -> None:
     graph.run_worker = flaky_worker
     run = context.new_run("crashy task")
     try:
-        server.graph.invoke({"task": run.task}, context.run_config(run))
+        server.graph_for("research").invoke({"task": run.task}, context.run_config(run))
         raise AssertionError("the first attempt should crash")
     except RuntimeError:
         pass
@@ -247,7 +247,7 @@ def main() -> None:
     crash["B"] = True
     late = context.new_run("crash again")
     with contextlib.suppress(RuntimeError):
-        server.graph.invoke({"task": late.task}, context.run_config(late))
+        server.graph_for("research").invoke({"task": late.task}, context.run_config(late))
     crash["B"] = False
     r().set(key(late.run_id, "alive"), "dead-process", px=600)  # expires during the watch
     stop = threading.Event()
@@ -306,7 +306,7 @@ def main() -> None:
         def stream(self, inp, config=None, stream_mode=None):
             yield self.invoke(inp, config)
 
-    server.graph = SlowGraph()
+    server.GRAPHS["research"] = SlowGraph()
     first, second = context.new_run("one"), context.new_run("two")
     t1 = threading.Thread(target=server._execute, args=(first,))
     t1.start()
@@ -335,7 +335,7 @@ def main() -> None:
                 time.sleep(0.05)
                 yield {"final": f"step {i}", "subtasks": [], "results": []}
 
-    server.graph = StepGraph()
+    server.GRAPHS["research"] = StepGraph()
     context.HEARTBEAT = 0.3  # beat every 0.1 s
     try:
         victim = context.new_run("long")
@@ -385,7 +385,7 @@ def main() -> None:
         def stream(self, inp, config=None, stream_mode=None):
             yield {"final": "quick", "subtasks": [], "results": []}
 
-    server.graph = Quick()
+    server.GRAPHS["research"] = Quick()
     before = set(r().scan_iter(match="run:*", _type="HASH"))
     sync_reply = TestClient(server.app).post("/run", json={"task": "sync call"}).json()
     assert sync_reply["final"] == "quick", sync_reply
