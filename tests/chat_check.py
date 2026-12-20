@@ -34,11 +34,13 @@ from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from langchain_core.messages import AIMessage  # noqa: E402
 
-import agents.swarm.graph as graph  # noqa: E402
+import agents.toolkit.patterns.team as graph  # noqa: E402
 from agents import chat, router  # noqa: E402
-from agents.swarm import context  # noqa: E402
-from agents.swarm.runstore import r  # noqa: E402
-from agents.swarm.tasks import ANSWER_CHECK, CRITIC, PLANNER, REVIEW, ROUTER, SYNTH  # noqa: E402
+from agents.swarms.research.prompts import CRITIC, PLANNER, REVIEW, SYNTH  # noqa: E402
+from agents.toolkit import context  # noqa: E402
+from agents.toolkit.chat_prompts import ANSWER_CHECK, ROUTER  # noqa: E402
+from agents.toolkit.factory import build_swarm, get_swarm  # noqa: E402
+from agents.toolkit.runstore import r  # noqa: E402
 
 if os.environ.get("REDIS_FLUSH_OK") == "1":
     r().flushdb()  # a throwaway test Redis (tests/conftest.py): fixed chat ids start clean
@@ -86,7 +88,7 @@ def main() -> None:
     # ----------------------------------------------------------- review loop
     worked: list[tuple[str, str]] = []
 
-    def fake_worker(role, instruction, task, run_id, depth=0, context=""):
+    def fake_worker(role, instruction, task, run_id, depth=0, context="", swarm=""):
         worked.append((instruction, context))
         return f"{role} result for: {instruction}"
 
@@ -109,7 +111,7 @@ def main() -> None:
     )
     graph.make_llm = llm
     run = context.new_run("t")
-    out = graph.build_graph().invoke({"task": "t"}, context.run_config(run))
+    out = build_swarm(get_swarm("research")).invoke({"task": "t"}, context.run_config(run))
     assert [r["id"] for r in sorted(out["results"], key=lambda r: r["id"])] == [1, 2], out
     assert out["round"] == 2 and out["final"] == "final answer", out
     assert worked[1] == ("verify X", worked[1][1]) and "find X" in worked[1][1]  # context passed
@@ -128,7 +130,7 @@ def main() -> None:
         }
     )
     graph.make_llm = llm
-    out = graph.build_graph().invoke({"task": "t"})
+    out = build_swarm(get_swarm("research")).invoke({"task": "t"})
     assert len(worked) == 1 and out["final"] == "only one round", out
     llm = Scripted(
         {
@@ -139,7 +141,7 @@ def main() -> None:
         }
     )
     graph.make_llm = llm
-    assert graph.build_graph().invoke({"task": "t"})["final"] == "safe"
+    assert build_swarm(get_swarm("research")).invoke({"task": "t"})["final"] == "safe"
     print("ok  review loop: stops when the review says done or can't be parsed")
 
     # --------------------------------------------------------------- routing

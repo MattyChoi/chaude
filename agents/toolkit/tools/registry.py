@@ -1,9 +1,10 @@
 """Which tools each worker starts with, and the tools for finding and loading the rest.
 
 Small models pick tools worse as the list grows, and every tool definition costs prompt
-tokens on every call. So each role starts with a short list (tasks.WORKER_TOOLS plus
-tasks.CORE_TOOLS); everything else is "deferred": the model finds it with search_tools and
-switches it on with load_tools, and the tool loop re-binds the model with the bigger list.
+tokens on every call. So each role starts with a short list (its RoleSpec.tools plus the
+spec's core_tools, see agents/toolkit/spec.py); everything else is "deferred": the model finds
+it with search_tools and switches it on with load_tools, and the tool loop re-binds the model
+with the bigger list.
 """
 
 from __future__ import annotations
@@ -13,15 +14,13 @@ import re
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 
-from agents.swarm.common import MAX_DELEGATIONS
-from agents.swarm.context import ctx_from, worker_state
-from agents.swarm.tasks import CORE_TOOLS, WORKER_TOOLS
-from agents.swarm.tools.base import BASE_TOOLS
-from agents.swarm.tools.browser import BROWSER_TOOLS
-from agents.swarm.tools.mcp import load_mcp_tools
-from agents.swarm.tools.sandbox import SANDBOX_TOOLS
-from agents.swarm.tools.scheduler import SCHEDULE_TOOLS
-from agents.swarm.tools.web import WEB_TOOLS
+from agents.toolkit.context import ctx_from, worker_state
+from agents.toolkit.tools.base import BASE_TOOLS
+from agents.toolkit.tools.browser import BROWSER_TOOLS
+from agents.toolkit.tools.mcp import load_mcp_tools
+from agents.toolkit.tools.sandbox import SANDBOX_TOOLS
+from agents.toolkit.tools.scheduler import SCHEDULE_TOOLS
+from agents.toolkit.tools.web import WEB_TOOLS
 
 
 @tool
@@ -56,19 +55,23 @@ def delegate(role: str, instruction: str, config: RunnableConfig) -> str:
     analyst) and get its result back. Give a complete instruction: the helper can't see your
     conversation. Use it to parallelize or to get a different specialist; don't delegate your
     whole subtask."""
-    from agents.swarm import graph  # late import: graph imports this module
+    # late imports: the factory and the patterns import this module
+    from agents.toolkit.factory import DEFAULT_SWARM, get_swarm
+    from agents.toolkit.patterns import team
 
-    if role not in WORKER_TOOLS:
-        return f"unknown role {role}; use researcher, coder or analyst"
     ws = worker_state(config)
+    spec = get_swarm(str(ws.get("swarm") or DEFAULT_SWARM))  # the run's own swarm
+    if role not in spec.roles:
+        return f"unknown role {role}; use {', '.join(spec.roles)}"
     if ws.get("depth", 0) >= 1:
         return "helpers can't delegate further; do this part yourself"
     ctx = ctx_from(config)
-    if ctx.add_delegation() > MAX_DELEGATIONS:  # atomic across workers and processes
+    if ctx.add_delegation() > spec.max_delegations:  # atomic across workers, processes
         return "delegation budget for this run is used up; do this part yourself"
     ctx.log("delegate", role=role, instruction=instruction[:200])
     depth = int(ws.get("depth", 0)) + 1
-    return graph.run_worker(role, instruction, str(ws.get("task", "")), ctx.run_id, depth=depth)
+    task = str(ws.get("task", ""))
+    return team.run_worker(role, instruction, task, ctx.run_id, depth=depth, swarm=spec.name)
 
 
 REGISTRY: dict[str, BaseTool] = {
@@ -84,6 +87,8 @@ REGISTRY: dict[str, BaseTool] = {
 REGISTRY.update(load_mcp_tools())
 
 
-def starting_tools(role: str, depth: int = 0) -> list[str]:
-    names = WORKER_TOOLS[role] + CORE_TOOLS
-    return [n for n in names if not (depth and n == "delegate")]
+def starting_tools(role: str, depth: int = 0, swarm: str = "") -> list[str]:
+    """The tools a role of `swarm` (default: the default swarm) starts with."""
+    from agents.toolkit.factory import DEFAULT_SWARM, get_swarm
+
+    return get_swarm(swarm or DEFAULT_SWARM).starting_tools(role, depth)

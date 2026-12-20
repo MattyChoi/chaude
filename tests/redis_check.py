@@ -39,15 +39,15 @@ sys.path.insert(0, str(ROOT))
 
 from langchain_core.messages import AIMessage  # noqa: E402
 
-from agents.swarm import context  # noqa: E402
-from agents.swarm.runstore import HEARTBEAT, key, r  # noqa: E402
-from agents.swarm.tasks import CRITIC, PLANNER, REVIEW, SYNTH  # noqa: E402
+from agents.swarms.research.prompts import CRITIC, PLANNER, REVIEW, SYNTH  # noqa: E402
+from agents.toolkit import context  # noqa: E402
+from agents.toolkit.runstore import HEARTBEAT, key, r  # noqa: E402
 
 if os.environ.get("REDIS_FLUSH_OK") == "1":
     r().flushdb()  # a throwaway test Redis: start clean
 
 import agents.server as server  # noqa: E402  (after the flush: it creates checkpoint indexes)
-import agents.swarm.graph as graph  # noqa: E402
+import agents.toolkit.patterns.team as graph  # noqa: E402
 
 
 class Scripted:
@@ -211,7 +211,7 @@ def main() -> None:
     calls: list[str] = []
     crash = {"B": True}
 
-    def flaky_worker(role, instruction, task, run_id, depth=0, context=""):
+    def flaky_worker(role, instruction, task, run_id, depth=0, context="", swarm=""):
         calls.append(instruction)
         if crash.get(instruction):
             raise RuntimeError("process died mid-worker")
@@ -408,7 +408,7 @@ def main() -> None:
     # its own copy of schedules.json and drop the other's.
     adder = (
         "import sys, time\n"
-        "from agents.swarm.tools import scheduler\n"
+        "from agents.toolkit.tools import scheduler\n"
         "who, start = sys.argv[1], float(sys.argv[2])\n"
         "time.sleep(max(0.0, start - time.time()))\n"
         "for i in range(8):\n"

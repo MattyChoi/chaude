@@ -7,7 +7,7 @@ from typing import Any
 from langchain_core.language_models.chat_models import BaseChatModel
 from pydantic import SecretStr
 
-from agents.swarm.common import BACKEND, BASE_URL, MODEL, THINKING
+from agents.toolkit.common import BACKEND, BASE_URL, MODEL, THINKING
 
 
 def make_llm(

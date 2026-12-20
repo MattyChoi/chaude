@@ -182,11 +182,11 @@ def main() -> None:
         from langchain_core.runnables import RunnableConfig
         from langchain_core.tools import BaseTool
 
-        from agents.swarm import compaction, context
-        from agents.swarm.context import RunContext, new_run, worker_state
-        from agents.swarm.tools import base as tools
-        from agents.swarm.tools import scheduler, web
-        from agents.swarm.tools.registry import REGISTRY, starting_tools
+        from agents.toolkit import compaction, context
+        from agents.toolkit.context import RunContext, new_run, worker_state
+        from agents.toolkit.tools import base as tools
+        from agents.toolkit.tools import scheduler, web
+        from agents.toolkit.tools.registry import REGISTRY, starting_tools
 
         def cfg_for(ctx: RunContext, **worker: Any) -> RunnableConfig:
             return {
@@ -396,12 +396,19 @@ def main() -> None:
         assert "delegate" not in starting_tools(
             "coder", depth=1
         ) and "run_python" in starting_tools("coder")
-        import agents.swarm.graph as graph
+        import agents.toolkit.patterns.team as graph
+        from agents.toolkit.loop import run_tool_loop
 
         calls: list[tuple[str, int]] = []
 
         def fake_run_worker(
-            role: str, instruction: str, task: str, run_id: str, depth: int = 0
+            role: str,
+            instruction: str,
+            task: str,
+            run_id: str,
+            depth: int = 0,
+            context: str = "",
+            swarm: str = "",
         ) -> str:
             calls.append((role, depth))
             return "helper done"
@@ -467,7 +474,7 @@ def main() -> None:
         lctx = new_run("t")
         lcfg = cfg_for(lctx, active=starting_tools("analyst"))
         loop_msgs: list[BaseMessage] = [SystemMessage("s"), HumanMessage("look at chart.png")]
-        out = graph._run_tool_loop(cast(BaseChatModel, model), loop_msgs, "worker:analyst", lcfg)
+        out = run_tool_loop(cast(BaseChatModel, model), loop_msgs, "worker:analyst", lcfg)
         assert out == "It is a chart."
         assert "not enabled" in loop_msgs[3].content  # browser_open wasn't loaded
         assert len(model.bound) == 2 and "view_image" in model.bound[1]  # re-bound after load_tools

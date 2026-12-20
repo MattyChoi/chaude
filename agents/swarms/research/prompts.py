@@ -1,4 +1,6 @@
-from agents.swarm.common import MAX_WORKERS
+"""Prompts of the research team."""
+
+from agents.toolkit.common import MAX_WORKERS
 
 PLANNER = f"""You are the planner of a small agent team running on a local model.
 Break the user's task into 1-{MAX_WORKERS} independent subtasks that can run IN PARALLEL.
@@ -24,40 +26,6 @@ WORKER = {
     "key numbers.",
 }
 
-# Tools each role starts with. Everything else in the registry is found with search_tools
-# and switched on with load_tools (small models choose worse from long tool lists).
-WORKER_TOOLS = {
-    "researcher": [
-        "search_knowledge",
-        "web_search",
-        "fetch_url",
-        "read_file",
-        "read_pdf",
-        "find_files",
-        "grep",
-    ],
-    "coder": [
-        "list_workspace",
-        "find_files",
-        "grep",
-        "read_file",
-        "edit_file",
-        "write_file",
-        "run_python",
-        "run_shell",
-    ],
-    "analyst": ["calculator", "run_python", "read_file", "read_pdf", "find_files"],
-}
-CORE_TOOLS = [
-    "todo_write",
-    "ask_user",
-    "remember",
-    "load_skill",
-    "delegate",
-    "search_tools",
-    "load_tools",
-]
-
 COMMON_RULES = """
 Working rules:
 - For work with several steps, write a todo list with todo_write and update it as you go.
@@ -82,23 +50,3 @@ cannot see the other results) and must say what was already found. Never repeat 
 Roles: researcher, coder, analyst. Reply ONLY with JSON:
 {{"done": true|false, "gaps": "what is missing",
   "subtasks": [{{"id": 1, "role": "researcher", "instruction": "..."}}]}}"""
-
-ROUTER = """Decide how to handle the user's latest chat message. Reply ONLY with JSON:
-{"route": "quick" | "knowledge" | "task", "reason": "a few words"}
-- quick: conversation, explanations, opinions, brainstorming, short writing or a short code
-  example: anything one good answer from a capable assistant can handle.
-- knowledge: questions about the user's own company: internal systems, documents, policies,
-  people, tickets, decisions or history (Slack, Confluence, Jira, Google Drive).
-- task: multi-step work that needs tools: researching current information on the web across
-  several sources, writing AND running or testing code, analysing data with computation,
-  comparing many options in depth, producing files or reports, or scheduling something.
-When unsure, choose quick."""
-
-ANSWER_CHECK = """An agent team asked the user a question and is waiting for the reply. Decide
-whether the user's message replies to that question, or ignores it and asks for something
-new. Reply ONLY with JSON:
-{"answers_question": true | false, "reason": "a few words"}
-- true: the message gives the information asked for, even partly, indirectly or with
-  extra requests attached, or it declines or says to choose for them.
-- false: the message is about something else entirely and does not address the question.
-When unsure, choose true."""

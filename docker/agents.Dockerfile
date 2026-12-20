@@ -22,7 +22,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --package agents --no-install-workspace
 
 WORKDIR /app
-COPY agents/swarm agents/swarm
+COPY agents/toolkit agents/toolkit
+COPY agents/swarms agents/swarms
 COPY agents/skills agents/skills
 COPY agents/server.py agents/chat.py agents/router.py agents/run_task.py agents/
 

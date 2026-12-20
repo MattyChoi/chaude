@@ -11,7 +11,7 @@ GET  /metrics, GET /health
 Runs started with /run can't ask questions (nobody is waiting to answer): ask_user tells the
 model to assume, and tools that need approval are refused. Use /runs (or run_task.py).
 
-Run state lives in Redis (agents/swarm/runstore.py) and the graph is checkpointed there after
+Run state lives in Redis (agents/toolkit/runstore.py) and the graph is checkpointed there after
 every node, so a restart resumes runs that were in flight (guide Step 14). Runs from /run
 aren't resumed: their result only goes back over that request, which a restart has cut.
 """
@@ -36,11 +36,12 @@ from pydantic import BaseModel
 from redis.lock import Lock
 
 from agents import chat
-from agents.swarm.context import RunContext, get_run, heartbeat, new_run, run_config
-from agents.swarm.graph import SwarmInput, build_graph
-from agents.swarm.metrics import RUN_DUR, RUNS
-from agents.swarm.runstore import HEARTBEAT, REDIS_URL, me, r
-from agents.swarm.tools import scheduler
+from agents.toolkit.context import RunContext, get_run, heartbeat, new_run, run_config
+from agents.toolkit.factory import build_swarm, get_swarm
+from agents.toolkit.metrics import RUN_DUR, RUNS
+from agents.toolkit.patterns.team import SwarmInput
+from agents.toolkit.runstore import HEARTBEAT, REDIS_URL, me, r
+from agents.toolkit.tools import scheduler
 
 app = FastAPI(title="qwen-swarm")
 log = logging.getLogger("uvicorn.error")  # shows up in `docker compose logs agents`
@@ -51,7 +52,7 @@ log = logging.getLogger("uvicorn.error")  # shows up in `docker compose logs age
 CHECKPOINT_TTL = {"default_ttl": 24 * 60, "refresh_on_read": True}
 checkpointer = RedisSaver(redis_url=REDIS_URL, ttl=CHECKPOINT_TTL)
 checkpointer.setup()  # creates the search indexes; safe on every start
-graph = build_graph(checkpointer)
+graph = build_swarm(get_swarm("research"), checkpointer)
 
 ORPHANED = (
     "The agents service restarted before this run finished. Runs started with POST /run "
